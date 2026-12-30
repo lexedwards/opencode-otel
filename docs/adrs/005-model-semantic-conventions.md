@@ -1,6 +1,6 @@
 ---
 name: Model operation semantic conventions
-status: accepted
+status: superseded by 007-standalone-genai-conventions
 ---
 # Model operation semantic conventions
 

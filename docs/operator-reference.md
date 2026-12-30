@@ -5,10 +5,12 @@
 | Endpoint | Signals | Path behavior |
 | --- | --- | --- |
 | None | Inactive; one informational diagnostic | No localhost fallback |
-| `endpoint` | Traces and metrics | Generic HTTP endpoint adds `/v1/traces` and `/v1/metrics` |
-| `traces.endpoint` / `metrics.endpoint` | Only the configured signal | Complete HTTP URL; gRPC host and port, no path |
+| `endpoint` | Traces, metrics, and logs | Generic HTTP endpoint adds `/v1/traces`, `/v1/metrics`, and `/v1/logs` |
+| `traces.endpoint` / `metrics.endpoint` / `logs.endpoint` | Only the configured signal | Complete HTTP URL; gRPC host and port, no path |
 
 Per-field precedence: **signal option → generic option → signal OTLP environment → generic OTLP environment → default**. Headers merge case-insensitively; specific values override generic ones. Invalid settings disable the affected signal with a content-free diagnostic. The first active process-wide configuration wins; restart OpenCode to change it. Failed exporter setup does not switch protocols.
+
+Use `logs: false` or `OTEL_LOGS_EXPORTER=none` to disable logs from a generic endpoint. An explicit `logs` options object takes precedence over `OTEL_LOGS_EXPORTER=none`.
 
 ## Transport and security
 
@@ -33,6 +35,10 @@ See [HTTP receiver and TLS examples](http-collector.md) or [experimental gRPC se
 | `traces.batchMaxSize` | `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | 512 |
 | `traces.batchDelayMillis` | `OTEL_BSP_SCHEDULE_DELAY` | 5000 ms |
 | `traces.batchTimeoutMillis` | `OTEL_BSP_EXPORT_TIMEOUT` | 30000 ms |
+| `logs.batchQueueSize` | `OTEL_BLRP_MAX_QUEUE_SIZE` | 2048 |
+| `logs.batchMaxSize` | `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` | 512 |
+| `logs.batchDelayMillis` | `OTEL_BLRP_SCHEDULE_DELAY` | 1000 ms |
+| `logs.batchTimeoutMillis` | `OTEL_BLRP_EXPORT_TIMEOUT` | 30000 ms |
 | `metrics.exportIntervalMillis` | `OTEL_METRIC_EXPORT_INTERVAL` | 60000 ms |
 | `metrics.metricTimeoutMillis` | `OTEL_METRIC_EXPORT_TIMEOUT` | 30000 ms |
 
@@ -42,9 +48,10 @@ Values must be positive integers; batch size cannot exceed queue size. `executio
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `capture.inputMessages`, `outputMessages`, `systemInstructions`, `toolDefinitions` | Off | Enable separately; `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` enables these four unless overridden. |
-| `capture.toolArguments`, `toolResults`, `errorMessages`, `stackTraces` | Off | Separate opt-ins; unaffected by the message-content umbrella. |
+| `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` | `NO_CONTENT` | Select which signals receive opted-in content. Without the variable, explicit per-category options enable capture on spans. |
+| `capture.inputMessages`, `outputMessages`, `systemInstructions`, `toolArguments`, `toolResults` | Off | Override individual categories within the selected destination. See [content capture](content-capture.md). |
+| `capture.toolDefinitions`, `errorMessages`, `stackTraces` | Off | Opt in independently of the standard content switch. |
 | `capture.redactKeys`, `redactPatterns` | Empty | Add property-name and text regex matches to built-in credential redaction. |
 | `propagateTraceContext` | `false` | Add W3C context to supported provider requests. Can expose trace IDs and break request signatures. |
 
-Redaction precedes the **4 KiB text** and **32 KiB attribute** limits. Oldest complete input messages drop first; inline binary is omitted, while external URI/file metadata may be retained. Compaction can capture its completed summary, never an incomplete input transcript. See [content capture](content-capture.md) and [propagation risks](provider-propagation.md). No OpenTelemetry logs or GenAI log events are emitted.
+Redaction precedes the **4 KiB text** and **32 KiB attribute** limits. Oldest complete input messages drop first; inline binary is omitted, while external URI/file metadata may be retained. Compaction can capture its completed summary, never an incomplete input transcript. See [content capture](content-capture.md) and [propagation risks](provider-propagation.md).

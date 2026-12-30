@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Adopt OpenTelemetry GenAI semantic conventions v0.1.0: operation-specific inference metrics, structured content attributes, and correlated GenAI log events.
+- See the [telemetry migration guide](docs/model-telemetry.md#migrate-dashboards-and-consumers) for renamed metrics, changed dimensions, and capture changes.
+
 ## [0.1.1] - 2026-09-25
 
 - Fix OpenCode CLI Git installation: avoid npm Git dependency preparation caused by the package's `build` script.
