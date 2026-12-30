@@ -152,6 +152,11 @@ test("opted-in context and completed text hooks attach content through the plugi
     app: { version: "2.0.16" },
     options: { traces: { endpoint: "https://collector.test/v1/traces" }, capture: { inputMessages: true, outputMessages: true } },
     location: { directory: "/workspace", project: { id: "project" } },
+    agent: {
+      async list() {
+        return { data: [{ id: "research", name: "Research Agent", description: "Find sources. Authorization: Bearer fixture-secret" }] }
+      }
+    },
     tool: {
       async hook() {
         return { async dispose() {} }
@@ -177,7 +182,7 @@ test("opted-in context and completed text hooks attach content through the plugi
               type: "session.step.started",
               id: "step",
               created: 1100,
-              data: { sessionID: "session", assistantMessageID: "msg", model: { id: "model", providerID: "openai" } }
+              data: { sessionID: "session", assistantMessageID: "msg", model: { id: "model", providerID: "openai" }, agent: "research" }
             }
             yield {
               type: "session.text.ended",
@@ -215,7 +220,12 @@ test("opted-in context and completed text hooks attach content through the plugi
     expect(exported.find((span) => span.name === "chat model")?.attributes["gen_ai.output.messages"]).toEqual([
       { role: "assistant", parts: [{ type: "text", content: "private response" }] }
     ])
-    expect(JSON.stringify(exported.find((span) => span.name === "invoke_agent")?.attributes)).not.toContain("private")
+    const root = exported.find((span) => span.name === "invoke_agent Research Agent")!
+    expect(root.attributes).toMatchObject({
+      "gen_ai.agent.name": "Research Agent",
+      "gen_ai.agent.description": "Find sources. Authorization=[redacted]"
+    })
+    expect(JSON.stringify(root.attributes)).not.toMatch(/private|fixture-secret/)
     expect(callbacks.size).toBe(0)
   } finally {
     advance()

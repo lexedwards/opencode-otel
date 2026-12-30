@@ -33,6 +33,7 @@ import {
   BatchSpanProcessor,
   ParentBasedSampler,
   type SpanExporter,
+  type SpanLimits,
   TraceIdRatioBasedSampler,
   TracerProvider
 } from "@opentelemetry/sdk-trace"
@@ -59,6 +60,7 @@ export type ModelEvent = {
     model?: { id: string; providerID: string }
     agent?: string
     agentName?: string
+    agentDescription?: string
     attempt?: number
     error?: { type: string; message: string; stack?: string; status?: number }
     finish?: string
@@ -109,7 +111,8 @@ export type SessionRelationEvent = {
   data: { sessionID: string; parentID?: string; title?: string }
 }
 
-type ToolState = { started: number; name: string; agentName?: string; span?: Span }
+type ToolState = { started: number; name: string; agentName?: string; span?: Span; identified: boolean }
+type FinishedTool = { messageID: string; span: Span; ended: number }
 type ModelState = {
   started: number
   sessionID: string
@@ -126,7 +129,7 @@ type ModelState = {
 }
 type CapturedContext = Partial<Record<"gen_ai.input.messages" | "gen_ai.system_instructions" | "gen_ai.tool.definitions" | "gen_ai.output.messages", Bounded>>
 type RequestContext = { model: { id: string; providerID: string }; attributes: Attributes; content: CapturedContext; eventInput?: Bounded }
-type CompactionState = { started: number; model: ModelState; execution?: Active }
+type CompactionState = { started: number; model: ModelState; execution?: Active; request?: RequestContext; observed: boolean }
 type Active = {
   id: string
   started: number
@@ -134,6 +137,7 @@ type Active = {
   agentName?: string
   tools: Map<string, ToolState>
   providerToolCalls: Set<string>
+  finishedToolSpans: Map<string, FinishedTool>
   completedTools: Set<string>
   toolCalls: number
   models: Map<string, ModelState>
@@ -146,16 +150,21 @@ type Active = {
 export type ToolEvent = {
   sessionID: string
   id: string
+  messageID?: string
   tool: string
   agentName?: string
+  agentDescription?: string
   status?: "completed" | "error"
   input?: unknown
   result?: unknown
   error?: unknown
 }
-export type ToolCalledEvent = { sessionID: string; id: string; executed: boolean }
+export type ToolCalledEvent = { sessionID: string; id: string; assistantMessageID?: string; executed: boolean }
 
 const inferenceMetric = "gen_ai.client.inference"
+const toolKey = (messageID: string | undefined, id: string) => JSON.stringify([messageID ?? "", id])
+// OpenCode's Gemini adapter generates IDs of this form when the response has no usable ID.
+const canBeProviderToolID = (id: string) => id.length > 0 && !/^tool_[a-f0-9]{32}$/i.test(id)
 const shortDurationBuckets = [0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92]
 const agentDurationBuckets = [0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 51.2, 102.4, 204.8, 409.6, 900, 1800, 3600, 7200, 14400, 43200, 86400]
 const callBuckets = [1, 2, 4, 8, 16, 32, 64, 128]
@@ -201,7 +210,8 @@ export class ExecutionTelemetry {
     private readonly expiryMillis = 24 * 60 * 60_000,
     private readonly privacy?: PrivacyPipeline,
     private readonly logger?: Logger,
-    private readonly captureMode: CaptureMode = "SPAN_ONLY"
+    private readonly captureMode: CaptureMode = "SPAN_ONLY",
+    private readonly spanValueLimit = Infinity
   ) {
     this.histogram = meter?.createHistogram("gen_ai.invoke_agent.duration", { unit: "s", advice: { explicitBucketBoundaries: agentDurationBuckets } })
     this.toolDuration = meter?.createHistogram("gen_ai.execute_tool.duration", { unit: "s", advice: { explicitBucketBoundaries: shortDurationBuckets } })
@@ -260,6 +270,7 @@ export class ExecutionTelemetry {
         span,
         tools: new Map(),
         providerToolCalls: new Set(),
+        finishedToolSpans: new Map(),
         completedTools: new Set(),
         toolCalls: 0,
         models: new Map(),
@@ -278,6 +289,7 @@ export class ExecutionTelemetry {
       return
     }
     this.active.delete(session)
+    this.flushToolSpans(execution)
     for (const tool of execution.tools.values()) {
       tool.span?.setAttribute("opencode.tool.outcome", "abandoned")
       tool.span?.end(event.created)
@@ -288,11 +300,10 @@ export class ExecutionTelemetry {
     }
     const compaction = this.compactions.get(session)
     if (compaction?.execution === execution) {
-      compaction.model.span?.setAttribute("opencode.model.outcome", "abandoned")
-      this.finishModel(compaction.model, event.created, {}, event.type === "session.execution.interrupted" ? "interrupted" : "abandoned")
+      this.abandonCompaction(compaction, event.created, event.type === "session.execution.interrupted")
       this.compactions.delete(session)
     }
-    const invocation = { "gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": execution.agentName }
+    const invocation = { "gen_ai.operation.name": "invoke_agent", ...(execution.agentName ? { "gen_ai.agent.name": execution.agentName } : {}) }
     this.toolCalls?.record(execution.toolCalls, invocation)
     this.inferenceCalls?.record(execution.inferenceCalls, invocation)
     const outcome = event.type.slice("session.execution.".length)
@@ -303,7 +314,7 @@ export class ExecutionTelemetry {
         : event.type === "session.execution.interrupted"
           ? "interrupted"
           : undefined
-    const attrs = { ...invocation, "error.type": errorType }
+    const attrs = errorType ? { ...invocation, "error.type": errorType } : invocation
     this.histogram?.record(duration, attrs)
     execution.span?.setAttribute("opencode.execution.outcome", outcome)
     if (errorType) {
@@ -327,7 +338,12 @@ export class ExecutionTelemetry {
     kind: "primary" | "compaction" | "title" | "generate",
     model: { id: string; providerID: string }
   ): SpanContext | undefined {
-    if (kind === "compaction") return this.compactions.get(sessionID)?.model.span?.spanContext()
+    if (kind === "compaction") {
+      const compaction = this.compactions.get(sessionID)
+      if (!compaction) return undefined
+      this.observeCompaction(compaction, model)
+      return compaction.model.span?.spanContext()
+    }
     if (kind !== "primary") return undefined
     const execution = this.active.get(sessionID)
     if (!execution) return undefined
@@ -366,9 +382,11 @@ export class ExecutionTelemetry {
     }
     const request = { model: { id: event.model.id, providerID: event.model.providerID }, attributes: requestAttributes(event.options), content, eventInput }
     const provider = this.modelProvider(event.model.providerID)
+    const compaction = kind === "compaction" ? this.compactions.get(event.sessionID) : undefined
+    if (compaction) compaction.request = request
     const active =
       kind === "compaction"
-        ? this.compactions.get(event.sessionID)?.model
+        ? compaction?.model
         : [...(this.active.get(event.sessionID)?.models.values() ?? [])]
             .reverse()
             .find((step) => step.model === event.model.id && step.provider === provider && step.responseEnded === undefined)
@@ -403,8 +421,14 @@ export class ExecutionTelemetry {
         step.span?.setAttribute(`opencode.${key}.omitted_messages`, bounded.omittedMessages)
         step.span?.setAttribute(`opencode.${key}.omitted_bytes`, bounded.omittedBytes)
       }
-      if (bounded.value.length) step.span?.setAttribute(key, bounded.value)
+      if (bounded.value.length) this.setStructuredAttribute(step.span, key, bounded.value)
     }
+  }
+
+  private setStructuredAttribute(span: Span | undefined, key: string, value: unknown): void {
+    if (!span || value === undefined) return
+    if (this.spanValueLimit !== Infinity && !fitsSpanValue(value, this.spanValueLimit)) return
+    span.setAttribute(key, value)
   }
 
   private recordException(eventName: string, span: Span | undefined, timestamp: number, type: string, error: unknown): void {
@@ -424,10 +448,11 @@ export class ExecutionTelemetry {
     return provider === "mistral_ai" ? "mistral" : provider
   }
 
-  private identifyAgent(execution: Active, name?: string): void {
+  private identifyAgent(execution: Active, name?: string, description?: string): void {
     if (execution.agentName !== undefined || !name) return
     execution.agentName = name
     execution.span?.setAttribute("gen_ai.agent.name", name)
+    if (description && this.privacy) execution.span?.setAttribute("gen_ai.agent.description", this.privacy.text(description))
     execution.span?.updateName(`invoke_agent ${name}`)
   }
 
@@ -504,6 +529,7 @@ export class ExecutionTelemetry {
     for (const [session, execution] of this.active) {
       if (now - execution.started < this.expiryMillis) continue
       this.active.delete(session)
+      this.flushToolSpans(execution)
       for (const tool of execution.tools.values()) {
         tool.span?.setAttribute("opencode.tool.outcome", "abandoned")
         tool.span?.end(now)
@@ -518,8 +544,7 @@ export class ExecutionTelemetry {
     }
     for (const [session, compaction] of this.compactions) {
       if (now - compaction.started < this.expiryMillis && (!compaction.execution || this.active.get(session) === compaction.execution)) continue
-      compaction.model.span?.setAttribute("opencode.model.outcome", "abandoned")
-      this.finishModel(compaction.model, now, {}, "abandoned")
+      this.abandonCompaction(compaction, now)
       this.compactions.delete(session)
       expired = true
     }
@@ -542,7 +567,7 @@ export class ExecutionTelemetry {
       const started = event.data.started ?? event.created
       const provider = this.modelProvider(event.data.model.providerID)
       const model = event.data.model.id
-      this.identifyAgent(execution, event.data.agentName)
+      this.identifyAgent(execution, event.data.agentName, event.data.agentDescription)
       const contentKey = `primary:${event.data.sessionID}:${provider}:${model}`
       const pending = this.pendingContext.get(contentKey)?.request
       const attrs = {
@@ -585,18 +610,21 @@ export class ExecutionTelemetry {
       return
     }
     execution.models.delete(id)
+    this.flushToolSpans(execution, id)
     execution.completedModels.add(id)
     if (execution.completedModels.size > 4096) execution.completedModels.delete(execution.completedModels.values().next().value!)
-    this.finishModel(step, event.created, event.data, event.type === "session.step.failed" ? "failed" : "completed")
+    const outcome = event.type === "session.step.ended" ? "completed" : event.data.error?.type === "aborted" ? "interrupted" : "failed"
+    this.finishModel(step, event.created, event.data, outcome)
   }
 
   onCompactionEvent(event: CompactionEvent): void {
     const session = event.data.sessionID
     if (event.type === "session.compaction.delta") {
-      const step = this.compactions.get(session)?.model
-      if (step && event.created >= step.started) {
-        step.streaming = true
-        step.span?.setAttribute("gen_ai.request.stream", true)
+      const compaction = this.compactions.get(session)
+      if (compaction && event.created >= compaction.started) {
+        compaction.model.streaming = true
+        this.observeCompaction(compaction)
+        compaction.model.span?.setAttribute("gen_ai.request.stream", true)
       }
       return
     }
@@ -605,23 +633,11 @@ export class ExecutionTelemetry {
       this.compactionSeen.add(event.id)
       if (this.compactionSeen.size > 4096) this.compactionSeen.delete(this.compactionSeen.values().next().value!)
       const execution = this.active.get(session)
-      const parent = execution?.span ? trace.setSpan(ROOT_CONTEXT, execution.span) : ROOT_CONTEXT
-      const span = this.tracer?.startSpan(
-        "chat",
-        {
-          kind: SpanKind.CLIENT,
-          startTime: event.created,
-          attributes: { "gen_ai.operation.name": "chat", "gen_ai.conversation.id": session, "opencode.model.kind": "compaction" }
-        },
-        parent
-      )
-      const model = { started: event.created, sessionID: session, span, provider: "unknown", model: "", retries: 0, retryEvents: new Set<string>() }
-      this.compactions.set(session, { started: event.created, execution, model })
-      if (execution) execution.inferenceCalls++
       const key = `compaction:${session}`
-      const pending = this.pendingContext.get(key)?.request
-      if (pending) this.applyContext(model, pending)
+      const request = this.pendingContext.get(key)?.request
       this.pendingContext.delete(key)
+      const model = { started: event.created, sessionID: session, provider: "unknown", model: "", retries: 0, retryEvents: new Set<string>() }
+      this.compactions.set(session, { started: event.created, execution, model, observed: false, request })
       const terminal = this.takeTerminal<CompactionEvent>(`compaction:${session}`, event.created)
       if (terminal) this.onCompactionEvent(terminal)
       return
@@ -633,19 +649,64 @@ export class ExecutionTelemetry {
     }
     if (event.created < compaction.started) return
     this.compactions.delete(session)
-    const model = event.data.model
-    if (model) {
-      compaction.model.provider = this.modelProvider(model.providerID)
-      compaction.model.model = model.id
-      compaction.model.span?.updateName(`chat ${model.id}`)
-      compaction.model.span?.setAttribute("gen_ai.request.model", model.id)
-    }
+    const error = event.data.error?.type
+    if (
+      !compaction.observed &&
+      event.type === "session.compaction.failed" &&
+      (error === "compaction.unavailable" ||
+        (!compaction.request && !event.data.tokens && !event.data.model && !/^(provider\.|context\.|compaction\.failed$)/.test(error ?? "")))
+    )
+      return
+    this.observeCompaction(compaction, event.data.model)
     if (this.privacy?.options.outputMessages && event.type === "session.compaction.ended" && event.data.text) {
       this.attachContent(compaction.model, {
         "gen_ai.output.messages": this.privacy.bound([{ role: "assistant", parts: [{ type: "text", content: this.privacy.text(event.data.text) }] }])
       })
     }
-    this.finishModel(compaction.model, event.created, event.data, event.type === "session.compaction.failed" ? "failed" : "completed")
+    const outcome =
+      event.type === "session.compaction.ended" ? "completed" : error === "aborted" || error === "compaction.interrupted" ? "interrupted" : "failed"
+    this.finishModel(compaction.model, event.created, event.data, outcome)
+  }
+
+  private observeCompaction(compaction: CompactionState, model?: ModelEvent["data"]["model"]): void {
+    const step = compaction.model
+    const selected = model ?? compaction.request?.model
+    if (selected) {
+      step.provider = this.modelProvider(selected.providerID)
+      step.model = selected.id
+    }
+    if (compaction.observed) {
+      if (selected) {
+        step.span?.updateName(`chat ${step.model}`)
+        step.span?.setAttributes({ "gen_ai.request.model": step.model, "gen_ai.provider.name": step.provider })
+      }
+      return
+    }
+    compaction.observed = true
+    if (compaction.execution) compaction.execution.inferenceCalls++
+    const parent = compaction.execution?.span ? trace.setSpan(ROOT_CONTEXT, compaction.execution.span) : ROOT_CONTEXT
+    step.span = this.tracer?.startSpan(
+      step.model ? `chat ${step.model}` : "chat",
+      {
+        kind: SpanKind.CLIENT,
+        startTime: step.started,
+        attributes: {
+          "gen_ai.operation.name": "chat",
+          "gen_ai.conversation.id": step.sessionID,
+          "gen_ai.provider.name": step.provider,
+          ...(step.model ? { "gen_ai.request.model": step.model } : {}),
+          "opencode.model.kind": "compaction"
+        }
+      },
+      parent
+    )
+    if (compaction.request) this.applyContext(step, { ...compaction.request, model: model ?? compaction.request.model })
+  }
+
+  private abandonCompaction(compaction: CompactionState, ended: number, interrupted = false): void {
+    if (!compaction.observed) return
+    compaction.model.span?.setAttribute("opencode.model.outcome", "abandoned")
+    this.finishModel(compaction.model, ended, {}, interrupted ? "interrupted" : "abandoned")
   }
 
   private finishModel(
@@ -663,14 +724,14 @@ export class ExecutionTelemetry {
     if (finish) step.span?.setAttribute("gen_ai.response.finish_reasons", [finish])
     step.span?.setAttribute("gen_ai.provider.name", step.provider)
     const dimensions = { "gen_ai.operation.name": "chat", "gen_ai.provider.name": step.provider }
-    const inference = { ...dimensions, "gen_ai.request.model": step.model || undefined }
+    const inference = step.model ? { ...dimensions, "gen_ai.request.model": step.model } : dimensions
     const errorType = outcome === "failed" ? safeErrorType(data.error?.type) : failed ? outcome : undefined
-    const attrs = { ...inference, "error.type": errorType }
+    const attrs = errorType ? { ...inference, "error.type": errorType } : inference
     step.span?.setAttribute("opencode.gen_ai.retry.count", step.retries)
     if (errorType) {
       step.span?.setAttribute("error.type", errorType)
       step.span?.setStatus({ code: SpanStatusCode.ERROR })
-      this.recordException("gen_ai.client.inference.exception", step.span, ended, errorType, data.error)
+      if (outcome === "failed") this.recordException("gen_ai.client.inference.exception", step.span, ended, errorType, data.error)
     }
     const tokenAttributes = this.recordInferenceUsage(step.span, inference, attrs, inferenceUsage(data.tokens))
     ended = Math.min(ended, step.responseEnded ?? ended)
@@ -771,20 +832,38 @@ export class ExecutionTelemetry {
 
   onToolCalled(event: ToolCalledEvent): void {
     const execution = this.active.get(event.sessionID)
-    // OpenCode generates IDs of this form for Gemini calls without a usable provider ID.
-    if (!execution || event.executed || !event.id || /^tool_[a-f0-9]{32}$/i.test(event.id) || execution.completedTools.has(event.id)) return
-    const tool = execution.tools.get(event.id)
-    if (tool) tool.span?.setAttribute("gen_ai.tool.call.id", event.id)
-    else if (execution.providerToolCalls.size < 2048) execution.providerToolCalls.add(event.id)
+    const key = toolKey(event.assistantMessageID, event.id)
+    if (!execution || event.executed || !canBeProviderToolID(event.id)) return
+    const finished = execution.finishedToolSpans.get(key)
+    if (finished) {
+      execution.finishedToolSpans.delete(key)
+      finished.span.setAttribute("gen_ai.tool.call.id", event.id)
+      finished.span.end(finished.ended)
+      return
+    }
+    const tool = execution.tools.get(key)
+    if (tool) {
+      tool.identified = true
+      tool.span?.setAttribute("gen_ai.tool.call.id", event.id)
+    } else if (!execution.completedTools.has(key) && execution.providerToolCalls.size < 2048) execution.providerToolCalls.add(key)
+  }
+
+  private flushToolSpans(execution: Active, messageID?: string): void {
+    for (const [key, finished] of execution.finishedToolSpans) {
+      if (messageID !== undefined && messageID !== finished.messageID) continue
+      finished.span.end(finished.ended)
+      execution.finishedToolSpans.delete(key)
+    }
   }
 
   toolBefore(event: ToolEvent): void {
     const execution = this.active.get(event.sessionID)
-    if (!execution || execution.tools.has(event.id) || execution.completedTools.has(event.id) || execution.tools.size >= 2048) return
+    const key = toolKey(event.messageID, event.id)
+    if (!execution || execution.tools.has(key) || execution.completedTools.has(key) || execution.tools.size >= 2048) return
     const started = this.now()
-    this.identifyAgent(execution, event.agentName)
+    this.identifyAgent(execution, event.agentName, event.agentDescription)
     execution.toolCalls++
-    const callID = execution.providerToolCalls.delete(event.id) ? event.id : undefined
+    const callID = execution.providerToolCalls.delete(key) ? event.id : undefined
     const parent = execution.span ? trace.setSpan(ROOT_CONTEXT, execution.span) : ROOT_CONTEXT
     const span =
       this.tracer && execution.span
@@ -804,42 +883,46 @@ export class ExecutionTelemetry {
             parent
           )
         : undefined
-    execution.tools.set(event.id, { started, span, name: event.tool, agentName: event.agentName ?? execution.agentName })
+    execution.tools.set(key, { started, span, name: event.tool, agentName: event.agentName ?? execution.agentName, identified: callID !== undefined })
     if (span && this.captureMode !== "EVENT_ONLY" && this.privacy?.options.toolArguments)
-      span.setAttribute("gen_ai.tool.call.arguments", this.privacy.boundObject(event.input))
+      this.setStructuredAttribute(span, "gen_ai.tool.call.arguments", this.privacy.boundObject(event.input))
   }
 
   toolAfter(event: ToolEvent): void {
     const execution = this.active.get(event.sessionID)
-    const tool = execution?.tools.get(event.id)
-    if (!execution || !tool) return
-    execution.tools.delete(event.id)
-    execution.completedTools.add(event.id)
+    const key = toolKey(event.messageID, event.id)
+    const tool = execution?.tools.get(key)
+    if (!execution || !tool || tool.name !== event.tool) return
+    execution.tools.delete(key)
+    execution.completedTools.add(key)
     const ended = this.now()
     const outcome = event.status === "error" ? "error" : "completed"
     this.toolDuration?.record(Math.max(0, (ended - tool.started) / 1000), {
       "gen_ai.tool.name": tool.name,
-      "gen_ai.agent.name": tool.agentName,
-      "error.type": outcome === "error" ? "tool.error" : undefined
+      ...(tool.agentName ? { "gen_ai.agent.name": tool.agentName } : {}),
+      ...(outcome === "error" ? { "error.type": "tool.error" } : {})
     })
     tool.span?.setAttribute("opencode.tool.outcome", outcome)
     if (outcome === "error") tool.span?.setAttribute("error.type", "tool.error")
     if (outcome === "error") this.recordException("gen_ai.execute_tool.exception", tool.span, ended, "tool.error", event.error)
     if (outcome === "completed" && tool.span && this.captureMode !== "EVENT_ONLY" && this.privacy?.options.toolResults)
-      tool.span.setAttribute("gen_ai.tool.call.result", this.privacy.boundObject(event.result))
+      this.setStructuredAttribute(tool.span, "gen_ai.tool.call.result", this.privacy.boundObject(event.result))
     if (outcome === "error") tool.span?.setStatus({ code: SpanStatusCode.ERROR })
-    tool.span?.end(ended)
+    if (tool.span && !tool.identified && event.messageID && canBeProviderToolID(event.id) && execution.finishedToolSpans.size < 2048) {
+      execution.finishedToolSpans.set(key, { messageID: event.messageID, span: tool.span, ended })
+    } else tool.span?.end(ended)
   }
 
   end(): void {
     const now = this.now()
     for (const execution of this.active.values()) {
+      this.flushToolSpans(execution)
       for (const tool of execution.tools.values()) tool.span?.end()
       for (const model of execution.models.values()) this.finishModel(model, now, {}, "abandoned")
       execution.span?.setAttribute("opencode.execution.outcome", "abandoned")
       execution.span?.end()
     }
-    for (const compaction of this.compactions.values()) this.finishModel(compaction.model, now, {}, "abandoned")
+    for (const compaction of this.compactions.values()) this.abandonCompaction(compaction, now)
     this.compactions.clear()
     this.compactionSeen.clear()
     this.parents.clear()
@@ -913,11 +996,22 @@ function safeTokens(tokens?: ModelEvent["data"]["tokens"]): ModelEvent["data"]["
     : undefined
 }
 
+const knownErrors = new Set([
+  "provider.timeout",
+  "provider.rate-limit",
+  "provider.invalid-request",
+  "provider.auth",
+  "provider.error",
+  "context.overflow",
+  "aborted",
+  "compaction.unavailable",
+  "compaction.failed",
+  "compaction.interrupted"
+])
+
 function safeErrorType(type?: string): string {
   // Arbitrary provider error types may themselves contain content or high-cardinality identifiers.
-  return type && new Set(["provider.timeout", "provider.rate-limit", "provider.invalid-request", "provider.auth", "context.overflow"]).has(type)
-    ? type
-    : "_OTHER"
+  return type && knownErrors.has(type) ? type : "_OTHER"
 }
 
 export type Exporters = { traces?: SpanExporter; metrics?: PushMetricExporter; logs?: LogRecordExporter }
@@ -1062,8 +1156,13 @@ export function makeExporters(config: Config, factories: Factories = httpFactori
   return result
 }
 
+function fitsSpanValue(value: unknown, limit: number): boolean {
+  if (typeof value === "string") return value.length <= limit
+  return !value || typeof value !== "object" || Object.values(value).every((entry) => fitsSpanValue(entry, limit))
+}
+
 function traceSampler(env = process.env) {
-  const ratio = Number(env.OTEL_TRACES_SAMPLER_ARG)
+  const ratio = env.OTEL_TRACES_SAMPLER_ARG?.trim() ? Number(env.OTEL_TRACES_SAMPLER_ARG) : NaN
   const probability = ratio >= 0 && ratio <= 1 ? ratio : 1
   switch (env.OTEL_TRACES_SAMPLER?.trim().toLowerCase()) {
     case "always_on":
@@ -1081,6 +1180,22 @@ function traceSampler(env = process.env) {
   }
 }
 
+function traceLimits(env = process.env): SpanLimits {
+  const setting = (key: string) => {
+    const raw = env[key]?.trim()
+    const value = raw ? Number(raw) : NaN
+    return value >= 0 ? value : undefined
+  }
+  return {
+    attributeCountLimit: setting("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT") ?? setting("OTEL_ATTRIBUTE_COUNT_LIMIT"),
+    attributeValueLengthLimit: setting("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT") ?? setting("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT"),
+    linkCountLimit: setting("OTEL_SPAN_LINK_COUNT_LIMIT"),
+    eventCountLimit: setting("OTEL_SPAN_EVENT_COUNT_LIMIT"),
+    attributePerEventCountLimit: setting("OTEL_SPAN_ATTRIBUTE_PER_EVENT_COUNT_LIMIT"),
+    attributePerLinkCountLimit: setting("OTEL_SPAN_ATTRIBUTE_PER_LINK_COUNT_LIMIT")
+  }
+}
+
 const instanceID = randomUUID()
 export function createTelemetry(
   config: Config,
@@ -1090,10 +1205,12 @@ export function createTelemetry(
   now: () => number = Date.now
 ) {
   const resource = resourceFromAttributes({ "service.name": "opencode", "service.version": version, "service.instance.id": instanceID })
+  const spanLimits = traceLimits()
   const traces = exporters.traces
     ? new TracerProvider({
         resource,
         sampler: traceSampler(),
+        spanLimits,
         spanProcessors: [
           new BatchSpanProcessor({
             exporter: exporters.traces,
@@ -1131,16 +1248,16 @@ export function createTelemetry(
         ]
       })
     : undefined
-  const captureEnabled = Object.entries(config.capture).some(([key, value]) => !key.startsWith("redact") && value === true)
   const execution = new ExecutionTelemetry(
     traces?.getTracer("opencode-otel"),
     metrics?.getMeter("opencode-otel"),
     now,
     config.providerNames,
     config.executionExpiryMillis,
-    captureEnabled ? new PrivacyPipeline(config.capture) : undefined,
+    new PrivacyPipeline(config.capture),
     logs?.getLogger("opencode-otel"),
-    config.captureMode
+    config.captureMode,
+    spanLimits.attributeValueLengthLimit
   )
   const cleanup = setInterval(
     () => {

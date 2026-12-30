@@ -13,7 +13,7 @@ Observed model operations use `gen_ai.operation.name=chat`. Spans carry the Open
 
 ## Metrics
 
-- `gen_ai.client.inference.duration`: primary dispatch through provider stream end, falling back to the terminal event if the stream boundary is missing. Compaction uses the observed operation's start and terminal events.
+- `gen_ai.client.inference.duration`: primary dispatch through provider stream end, falling back to the terminal event if the stream boundary is missing. Compaction uses the observed operation's start and terminal events, and omits lifecycle attempts that end before inference begins.
 - `gen_ai.client.inference.operation.input_tokens` and `.output_tokens`: per-operation histograms. Input includes cache reads and writes. Output includes reasoning tokens. Missing usage records zero in the histograms, and failures carry `error.type`.
 - `gen_ai.client.inference.usage.*`: counters of known positive usage. Cache and reasoning counters are subsets of total input and output. OpenCode does not provide per-modality counts here, so counters that require a modality use `unknown`.
 - `gen_ai.invoke_agent.inference_calls`: observed logical calls per execution, including failures. Retries do not add calls.

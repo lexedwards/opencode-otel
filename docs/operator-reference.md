@@ -28,6 +28,7 @@ See [HTTP receiver and TLS examples](http-collector.md) or [experimental gRPC se
 
 - Private SDK resources: `service.name=opencode`, `service.version=<running OpenCode version>`, process-scoped `service.instance.id`. Nothing is registered globally.
 - `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` affect traces, not metrics; metrics continue when spans are unsampled.
+- Standard `OTEL_SPAN_*_LIMIT` settings apply to spans, with `OTEL_ATTRIBUTE_*_LIMIT` as fallback for attribute count and value length. A structured span attribute is omitted if the value limit would truncate a field inside it.
 
 | Option | Environment | Default |
 | --- | --- | --- |

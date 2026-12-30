@@ -39,12 +39,17 @@ export default Plugin.define({
     const controller = new AbortController()
     const hooks: { dispose(): Promise<void> }[] = []
     if (pipeline) {
-      const agentNames = new Map<string, string>()
+      const agentsByID = new Map<string, { agentName: string; agentDescription?: string }>()
       void (async () => {
         try {
           const agents = await ctx.agent?.list()
           for (const agent of agents?.data.slice(0, 512) ?? []) {
-            if (agent.name && agent.name.length <= 128) agentNames.set(agent.id, agent.name)
+            if (agent.name && agent.name.length <= 128) {
+              agentsByID.set(agent.id, {
+                agentName: agent.name,
+                agentDescription: agent.description && agent.description.length <= 16384 ? agent.description : undefined
+              })
+            }
           }
         } catch {
           /* fail open */
@@ -54,7 +59,7 @@ export default Plugin.define({
         hooks.push(
           await ctx.tool.hook("execute.before", (event) => {
             try {
-              pipeline?.execution.toolBefore({ ...event, agentName: agentNames.get(event.agent) })
+              pipeline?.execution.toolBefore({ ...event, ...agentsByID.get(event.agent) })
             } catch {
               /* fail open */
             }
@@ -173,8 +178,8 @@ export default Plugin.define({
               else if (event.type.startsWith("session.compaction.")) pipeline?.execution.onCompactionEvent(event as CompactionEvent)
               else {
                 const model = event as ModelEvent
-                const agentName = model.data.agent && agentNames.get(model.data.agent)
-                pipeline?.execution.onModelEvent(agentName ? { ...model, data: { ...model.data, agentName } } : model)
+                const agent = model.data.agent && agentsByID.get(model.data.agent)
+                pipeline?.execution.onModelEvent(agent ? { ...model, data: { ...model.data, ...agent } } : model)
               }
             } catch {
               /* fail open */

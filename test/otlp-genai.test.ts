@@ -15,9 +15,12 @@ type WireValue = {
 }
 type WireSpan = { name: string; traceId: string; spanId: string; attributes: WireAttribute[] }
 type WireLog = { eventName: string; traceId: string; spanId: string; severityNumber: number; attributes: WireAttribute[] }
+type WirePoint = { attributes: WireAttribute[]; count?: string | number; sum?: number; asInt?: string | number; asDouble?: number }
+type WireMetric = { name: string; histogram?: { dataPoints: WirePoint[] }; sum?: { dataPoints: WirePoint[] } }
 type WireExport = {
   resourceSpans?: { scopeSpans: { spans: WireSpan[] }[] }[]
   resourceLogs?: { scopeLogs: { logRecords: WireLog[] }[] }[]
+  resourceMetrics?: { scopeMetrics: { metrics: WireMetric[] }[] }[]
 }
 
 function value(entry: WireValue): unknown {
@@ -45,6 +48,7 @@ function receiver() {
     endpoint: server.url.origin,
     spans: () => received.flatMap((batch) => batch.resourceSpans?.flatMap((group) => group.scopeSpans.flatMap((scope) => scope.spans)) ?? []),
     logs: () => received.flatMap((batch) => batch.resourceLogs?.flatMap((group) => group.scopeLogs.flatMap((scope) => scope.logRecords)) ?? []),
+    metrics: () => received.flatMap((batch) => batch.resourceMetrics?.flatMap((group) => group.scopeMetrics.flatMap((scope) => scope.metrics)) ?? []),
     close: () => server.stop(true)
   }
 }
@@ -267,3 +271,120 @@ test("stack-only capture omits the message from real exception stacks on both si
     otlp.close()
   }
 })
+
+test("OTLP inference measurements distinguish success, failure, interruption, and compaction without a request", async () => {
+  const otlp = receiver()
+  const telemetry = createTelemetry(resolveConfig({ endpoint: otlp.endpoint, protocol: "http/json" }, {}), "2.0.16")
+  try {
+    const c = telemetry.execution
+    const session = { sessionID: "session-metrics" }
+    const model = (id: string) => ({ id, providerID: "openai" })
+    const primary = { ...session, assistantMessageID: "primary" }
+    const aborted = { ...session, assistantMessageID: "aborted" }
+    c.onEvent({ type: "session.execution.started", id: "root", created: 1000, data: session }, "project")
+    c.onModelEvent({ type: "session.step.started", id: "start", created: 1100, data: { ...primary, model: model("ok") } })
+    c.onModelEvent({
+      type: "session.step.ended",
+      id: "end",
+      created: 1200,
+      data: { ...primary, finish: "stop", tokens: { input: 9, output: 4, reasoning: 3, cache: { read: 2, write: 1 } } }
+    })
+    c.onCompactionEvent({ type: "session.compaction.started", id: "c1", created: 1300, data: { ...session, reason: "auto" } })
+    c.onCompactionEvent({ type: "session.compaction.ended", id: "c2", created: 1400, data: { ...session, reason: "auto", model: model("compact") } })
+    c.onCompactionEvent({ type: "session.compaction.started", id: "c3", created: 1500, data: { ...session, reason: "auto" } })
+    c.onCompactionEvent({
+      type: "session.compaction.failed",
+      id: "c4",
+      created: 1600,
+      data: { ...session, reason: "auto", error: { type: "provider.timeout", message: "timeout" } }
+    })
+    c.onCompactionEvent({ type: "session.compaction.started", id: "c5", created: 1700, data: { ...session, reason: "manual" } })
+    c.onCompactionEvent({
+      type: "session.compaction.failed",
+      id: "c6",
+      created: 1800,
+      data: { ...session, reason: "manual", error: { type: "compaction.unavailable", message: "no request" } }
+    })
+    c.onModelEvent({ type: "session.step.started", id: "start-aborted", created: 1900, data: { ...aborted, model: model("cancelled") } })
+    c.onModelEvent({ type: "session.step.failed", id: "end-aborted", created: 2000, data: { ...aborted, error: { type: "aborted", message: "cancelled" } } })
+    c.onEvent({ type: "session.execution.interrupted", id: "end-root", created: 2100, data: session }, "project")
+    await telemetry.shutdown()
+
+    const metric = (name: string) => otlp.metrics().find((entry) => entry.name === name)!
+    const points = (name: string) => metric(name).histogram!.dataPoints.map((point) => ({ attributes: attributes(point.attributes), sum: point.sum }))
+    for (const [direction, expected] of [
+      ["input", 12],
+      ["output", 7]
+    ] as const) {
+      const usage = points(`gen_ai.client.inference.operation.${direction}_tokens`)
+      expect(usage).toHaveLength(4)
+      expect(usage.find((point) => point.attributes["gen_ai.request.model"] === "ok")).toMatchObject({ sum: expected })
+      expect(usage.find((point) => point.attributes["gen_ai.request.model"] === "ok")!.attributes).not.toHaveProperty("error.type")
+      const failed = usage.find((point) => point.attributes["error.type"] === "provider.timeout")!
+      expect(failed.sum).toBe(0)
+      expect(failed.attributes).not.toHaveProperty("gen_ai.request.model")
+    }
+    expect(points("gen_ai.client.inference.duration")).toHaveLength(4)
+    expect(points("gen_ai.invoke_agent.inference_calls")).toEqual([{ attributes: { "gen_ai.operation.name": "invoke_agent" }, sum: 4 }])
+    for (const [name, total] of [
+      ["input_tokens", 12],
+      ["output_tokens", 7],
+      ["cache_read.input_tokens", 2],
+      ["cache_write.input_tokens", 1],
+      ["reasoning.output_tokens", 3]
+    ] as const) {
+      const counter = metric(`gen_ai.client.inference.usage.${name}`).sum!.dataPoints
+      expect(counter).toHaveLength(1)
+      expect(Number(counter[0].asInt ?? counter[0].asDouble)).toBe(total)
+      expect(attributes(counter[0].attributes)["gen_ai.token.modality"]).toBe(name === "reasoning.output_tokens" ? undefined : "unknown")
+    }
+    const cancelled = otlp.spans().find((span) => span.name === "chat cancelled")!
+    expect(attributes(cancelled.attributes)).toMatchObject({ "gen_ai.response.finish_reasons": ["interrupted"], "error.type": "interrupted" })
+    expect(otlp.logs().some((log) => log.eventName.endsWith(".exception") && log.spanId === cancelled.spanId)).toBe(false)
+    expect(otlp.logs().filter((log) => log.eventName === "gen_ai.client.inference.operation.details")).toHaveLength(4)
+  } finally {
+    await telemetry.shutdown()
+    otlp.close()
+  }
+})
+
+for (const selection of ["logs-only", "disabled-option", "disabled-env"] as const) {
+  test(`OTLP export honors ${selection}`, async () => {
+    const otlp = receiver()
+    const config = resolveConfig(
+      selection === "logs-only"
+        ? { logs: { endpoint: `${otlp.endpoint}/v1/logs`, protocol: "http/json" } }
+        : { endpoint: otlp.endpoint, protocol: "http/json", ...(selection === "disabled-option" ? { logs: false } : {}) },
+      selection === "disabled-env" ? { OTEL_LOGS_EXPORTER: "none" } : {}
+    )
+    const telemetry = createTelemetry(config, "2.0.16")
+    try {
+      const c = telemetry.execution
+      const session = { sessionID: "session-signal" }
+      const step = { ...session, assistantMessageID: "one" }
+      c.onEvent({ type: "session.execution.started", id: "root", created: 1000, data: session }, "project")
+      c.onModelEvent({
+        type: "session.step.started",
+        id: "start",
+        created: 1100,
+        data: { ...step, model: { id: "model", providerID: "openai" } }
+      })
+      c.onModelEvent({ type: "session.step.ended", id: "step-end", created: 1200, data: step })
+      c.onEvent({ type: "session.execution.succeeded", id: "end", created: 1300, data: session }, "project")
+      await telemetry.shutdown()
+
+      if (selection === "logs-only") {
+        expect(otlp.spans()).toHaveLength(0)
+        expect(otlp.metrics()).toHaveLength(0)
+        expect(otlp.logs().map((entry) => entry.eventName)).toEqual(["gen_ai.client.inference.operation.details"])
+      } else {
+        expect(otlp.spans()).toHaveLength(2)
+        expect(otlp.metrics().some((entry) => entry.name === "gen_ai.client.inference.duration")).toBe(true)
+        expect(otlp.logs()).toHaveLength(0)
+      }
+    } finally {
+      await telemetry.shutdown()
+      otlp.close()
+    }
+  })
+}
