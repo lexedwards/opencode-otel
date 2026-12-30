@@ -1,10 +1,10 @@
-# v1 release readiness
+# Release readiness
 
-Unofficial community plugin. Package **0.1.1** targets OpenCode **2.0.16** (baseline **>=2.0.11**). Later v2 compatibility is best-effort; upstream does not promise SemVer compatibility for plugin APIs.
+Unofficial community plugin. Package **0.2.0** targets OpenCode **2.0.16** (baseline **>=2.0.11**). Later v2 compatibility is best-effort; upstream does not promise SemVer compatibility for plugin APIs.
 
 ## Reproducible checks
 
-From a clean checkout with Bun 1.4.0:
+From a clean checkout with Bun 1.4.5:
 
 ```sh
 bun install --frozen-lockfile

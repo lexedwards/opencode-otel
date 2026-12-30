@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.2.0] - 2026-12-30
 
 - Adopt OpenTelemetry GenAI semantic conventions v0.1.0: operation-specific inference metrics, structured content attributes, and correlated GenAI log events.
 - See the [telemetry migration guide](docs/model-telemetry.md#migrate-dashboards-and-consumers) for renamed metrics, changed dimensions, and capture changes.
@@ -21,3 +21,4 @@ Verification uses Bun unit tests and package checks; it does not establish launc
 
 [0.1.0]: https://github.com/lexedwards/opencode-otel/releases/tag/v0.1.0
 [0.1.1]: https://github.com/lexedwards/opencode-otel/releases/tag/v0.1.1
+[0.2.0]: https://github.com/lexedwards/opencode-otel/releases/tag/v0.2.0
