@@ -180,7 +180,7 @@ test("overlapping tools are root children with private, once-only outcomes and c
   pipeline.execution.toolAfter({ sessionID: "session-1", messageID: "first", id: "call-a", tool: "shell", status: "error" })
   time = 2000
   pipeline.execution.toolAfter({ sessionID: "session-1", id: generatedID, tool: "read", status: "completed", result: "secret /private/path" })
-  pipeline.execution.toolBefore({ sessionID: "session-1", messageID: "second", id: "call-a", tool: "write" })
+  pipeline.execution.toolBefore({ sessionID: "session-1", messageID: "second", id: "call-a", tool: "write_alias" })
   pipeline.execution.toolAfter({ sessionID: "session-1", messageID: "second", id: "call-a", tool: "write", status: "completed" })
   pipeline.execution.onToolCalled({ sessionID: "session-1", assistantMessageID: "second", id: "call-a", executed: false })
   pipeline.execution.onEvent(fixture("session.execution.succeeded", "end-tool", 2500), "project")
@@ -204,13 +204,16 @@ test("overlapping tools are root children with private, once-only outcomes and c
     "gen_ai.tool.call.id": "call-a"
   })
   expect(tools.find((tool) => tool.name === "execute_tool read")?.attributes["gen_ai.tool.call.id"]).toBeUndefined()
-  expect(tools.find((tool) => tool.name === "execute_tool write")?.attributes["gen_ai.tool.call.id"]).toBe("call-a")
+  expect(tools.find((tool) => tool.name === "execute_tool write_alias")?.attributes).toMatchObject({
+    "gen_ai.tool.call.id": "call-a",
+    "opencode.tool.outcome": "completed"
+  })
   const data = metrics.getMetrics().flatMap((r) => r.scopeMetrics.flatMap((s) => s.metrics))
   const calls = data.find((metric) => metric.descriptor.name === "gen_ai.invoke_agent.tool_calls")
   expect(calls?.descriptor.unit).toBe("{tool_call}")
   expect(calls?.dataPoints[0]?.value).toMatchObject({ sum: 3, count: 1 })
   const duration = data.find((metric) => metric.descriptor.name === "gen_ai.execute_tool.duration")
-  expect(duration?.dataPoints.map((point) => point.attributes["gen_ai.tool.name"]).sort()).toEqual(["read", "shell", "write"])
+  expect(duration?.dataPoints.map((point) => point.attributes["gen_ai.tool.name"]).sort()).toEqual(["read", "shell", "write_alias"])
   expect(JSON.stringify(data)).not.toMatch(/secret|private|session-1/)
   await pipeline.shutdown()
 })

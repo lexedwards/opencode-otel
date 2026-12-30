@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { Message, ToolResultPart } from "@opencode/ai"
 import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import Ajv from "ajv"
 import { resolveConfig } from "../src/config"
@@ -272,6 +273,57 @@ test("stack-only capture omits the message from real exception stacks on both si
   }
 })
 
+test("OTLP redacts serialized tool output and omits historical failed tool payloads", async () => {
+  const otlp = receiver()
+  const telemetry = createTelemetry(
+    resolveConfig(
+      { endpoint: otlp.endpoint, protocol: "http/json", capture: { toolArguments: false, errorMessages: false, redactKeys: ["customKey"] } },
+      { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "SPAN_AND_EVENT" }
+    ),
+    "2.0.16"
+  )
+  try {
+    const c = telemetry.execution
+    const session = { sessionID: "history" }
+    const step = { ...session, assistantMessageID: "message" }
+    const model = { id: "history-model", providerID: "openai" }
+    const structured = { password: "fixture-password", nested: { customKey: "fixture-custom", status: "OK" } }
+    const serialized = JSON.stringify(structured)
+    const result = ToolResultPart.make({ id: "call-ok", name: "read", result: { type: "text", value: serialized } })
+    const error = new ToolError({ message: 'Input received {"arg":"fixture-invalid-arg"}' })
+    const failed = ToolResultPart.make({
+      id: "call-failed",
+      name: "read",
+      result: { error, content: [{ type: "text", text: "fixture-failed-content" }] },
+      resultType: "error"
+    })
+    c.onEvent({ type: "session.execution.started", id: "start", created: 1000, data: session }, "project")
+    c.toolBefore({ ...session, id: "call-ok", tool: "read" })
+    c.toolAfter({ ...session, id: "call-ok", tool: "read", result: { output: structured, content: [{ type: "text", text: serialized }] } })
+    c.onModelEvent({ type: "session.step.started", id: "step", created: 1100, data: { ...step, model } })
+    c.captureContext({ ...session, model, system: [], messages: [Message.tool(result), Message.tool(failed)] }, "primary")
+    c.onModelEvent({ type: "session.step.ended", id: "step-end", created: 1200, data: step })
+    c.onEvent({ type: "session.execution.succeeded", id: "end", created: 1300, data: session }, "project")
+    await telemetry.shutdown()
+
+    const payload = JSON.stringify([otlp.spans(), otlp.logs()])
+    expect(payload).not.toMatch(/fixture-password|fixture-custom|fixture-invalid-arg|fixture-failed-content/)
+    const expected = { password: "[redacted]", nested: { customKey: "[redacted]", status: "OK" } }
+    const tool = attributes(otlp.spans().find((entry) => entry.name === "execute_tool read")!.attributes)
+    expect(tool["gen_ai.tool.call.result"]).toEqual({ output: expected, content: [{ type: "text", text: JSON.stringify(expected) }] })
+    const inference = attributes(otlp.spans().find((entry) => entry.name === "chat history-model")!.attributes)
+    expect(inference["gen_ai.input.messages"]).toEqual([
+      {
+        role: "tool",
+        parts: [{ id: "call-ok", type: "tool_call_response", response: { type: "text", value: JSON.stringify(expected) } }]
+      }
+    ])
+  } finally {
+    await telemetry.shutdown()
+    otlp.close()
+  }
+})
+
 test("OTLP inference measurements distinguish success, failure, interruption, and compaction without a request", async () => {
   const otlp = receiver()
   const telemetry = createTelemetry(resolveConfig({ endpoint: otlp.endpoint, protocol: "http/json" }, {}), "2.0.16")
@@ -304,6 +356,21 @@ test("OTLP inference measurements distinguish success, failure, interruption, an
       id: "c6",
       created: 1800,
       data: { ...session, reason: "manual", error: { type: "compaction.unavailable", message: "no request" } }
+    })
+    c.onCompactionEvent({
+      type: "session.compaction.failed",
+      id: "c8",
+      created: 1820,
+      data: { ...session, reason: "manual", error: { type: "provider.no-route", message: "no request" } }
+    })
+    c.onCompactionEvent({ type: "session.compaction.started", id: "c7", created: 1810, data: { ...session, reason: "manual" } })
+    c.onCompactionEvent({ type: "session.compaction.started", id: "c9", created: 1830, data: { ...session, reason: "manual" } })
+    c.captureContext({ ...session, model: model("unsupported"), system: [], messages: [] }, "compaction")
+    c.onCompactionEvent({
+      type: "session.compaction.failed",
+      id: "c10",
+      created: 1840,
+      data: { ...session, reason: "manual", error: { type: "provider.unsupported-operation", message: "no request" } }
     })
     c.onModelEvent({ type: "session.step.started", id: "start-aborted", created: 1900, data: { ...aborted, model: model("cancelled") } })
     c.onModelEvent({ type: "session.step.failed", id: "end-aborted", created: 2000, data: { ...aborted, error: { type: "aborted", message: "cancelled" } } })

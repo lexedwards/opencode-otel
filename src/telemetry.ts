@@ -111,7 +111,7 @@ export type SessionRelationEvent = {
   data: { sessionID: string; parentID?: string; title?: string }
 }
 
-type ToolState = { started: number; name: string; agentName?: string; span?: Span; identified: boolean }
+type ToolState = { started: number; name: string; agentName?: string; span?: Span; identified: boolean; nested: Map<string, number> }
 type FinishedTool = { messageID: string; span: Span; ended: number }
 type ModelState = {
   started: number
@@ -165,6 +165,7 @@ const inferenceMetric = "gen_ai.client.inference"
 const toolKey = (messageID: string | undefined, id: string) => JSON.stringify([messageID ?? "", id])
 // OpenCode's Gemini adapter generates IDs of this form when the response has no usable ID.
 const canBeProviderToolID = (id: string) => id.length > 0 && !/^tool_[a-f0-9]{32}$/i.test(id)
+const compactionPreflightErrors = new Set(["compaction.unavailable", "provider.no-route", "provider.unsupported-operation"])
 const shortDurationBuckets = [0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92]
 const agentDurationBuckets = [0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 51.2, 102.4, 204.8, 409.6, 900, 1800, 3600, 7200, 14400, 43200, 86400]
 const callBuckets = [1, 2, 4, 8, 16, 32, 64, 128]
@@ -653,7 +654,7 @@ export class ExecutionTelemetry {
     if (
       !compaction.observed &&
       event.type === "session.compaction.failed" &&
-      (error === "compaction.unavailable" ||
+      (compactionPreflightErrors.has(error ?? "") ||
         (!compaction.request && !event.data.tokens && !event.data.model && !/^(provider\.|context\.|compaction\.failed$)/.test(error ?? "")))
     )
       return
@@ -859,7 +860,13 @@ export class ExecutionTelemetry {
   toolBefore(event: ToolEvent): void {
     const execution = this.active.get(event.sessionID)
     const key = toolKey(event.messageID, event.id)
-    if (!execution || execution.tools.has(key) || execution.completedTools.has(key) || execution.tools.size >= 2048) return
+    if (!execution || execution.completedTools.has(key)) return
+    const pending = execution.tools.get(key)
+    if (pending) {
+      if (event.tool !== pending.name) pending.nested.set(event.tool, (pending.nested.get(event.tool) ?? 0) + 1)
+      return
+    }
+    if (execution.tools.size >= 2048) return
     const started = this.now()
     this.identifyAgent(execution, event.agentName, event.agentDescription)
     execution.toolCalls++
@@ -883,7 +890,14 @@ export class ExecutionTelemetry {
             parent
           )
         : undefined
-    execution.tools.set(key, { started, span, name: event.tool, agentName: event.agentName ?? execution.agentName, identified: callID !== undefined })
+    execution.tools.set(key, {
+      started,
+      span,
+      name: event.tool,
+      agentName: event.agentName ?? execution.agentName,
+      identified: callID !== undefined,
+      nested: new Map()
+    })
     if (span && this.captureMode !== "EVENT_ONLY" && this.privacy?.options.toolArguments)
       this.setStructuredAttribute(span, "gen_ai.tool.call.arguments", this.privacy.boundObject(event.input))
   }
@@ -892,7 +906,14 @@ export class ExecutionTelemetry {
     const execution = this.active.get(event.sessionID)
     const key = toolKey(event.messageID, event.id)
     const tool = execution?.tools.get(key)
-    if (!execution || !tool || tool.name !== event.tool) return
+    if (!execution || !tool) return
+    // Code Mode shares the outer call ID with its nested tools. Direct aliases can resolve to a different name.
+    const nested = tool.nested.get(event.tool)
+    if (nested !== undefined) {
+      if (nested > 1) tool.nested.set(event.tool, nested - 1)
+      else tool.nested.delete(event.tool)
+      return
+    }
     execution.tools.delete(key)
     execution.completedTools.add(key)
     const ended = this.now()
@@ -1004,7 +1025,7 @@ const knownErrors = new Set([
   "provider.error",
   "context.overflow",
   "aborted",
-  "compaction.unavailable",
+  ...compactionPreflightErrors,
   "compaction.failed",
   "compaction.interrupted"
 ])

@@ -26,6 +26,7 @@ Inline image, audio, video, file bytes, base64 and data URLs are omitted. Extern
 
 ## Source limitations
 
+- Structured tool output is redacted even when OpenCode also supplies it as JSON text. Invalid or oversized JSON-like tool text is omitted. Failed tool result parts are omitted from input history; use the separate exception controls for diagnostic details.
 - Primary input: OpenCode context hook. Assistant output: completed text events for the active model. Missing or unmatched events are omitted.
 - Compaction: only the **completed summary** may be captured as output; no partial input transcript or text deltas.
 - Title and transient generate requests have no model spans or captured content.

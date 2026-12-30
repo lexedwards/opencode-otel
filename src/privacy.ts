@@ -33,7 +33,7 @@ export class PrivacyPipeline {
     const credentialsRemoved = value
       .replace(/\b(authorization|proxy-authorization)["']?[ \t]*[:=][^\r\n]*/gi, "$1=[redacted]")
       .replace(
-        /\b(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|cookie)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+        /\b(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|cookie)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
         "$1=[redacted]"
       )
       .replace(/\bdata:[^\s,]*,[^\s"'<>]+/gi, "[binary omitted]")
@@ -51,16 +51,20 @@ export class PrivacyPipeline {
     return result + suffix
   }
 
-  value(input: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
-    if (typeof input === "string") return /^[\u0000-\u0020]*d[\t\r\n]*a[\t\r\n]*t[\t\r\n]*a[\t\r\n]*:/i.test(input) ? "[binary omitted]" : this.text(input)
+  value(input: unknown, toolPayload = false, depth = 0, seen = new WeakSet<object>()): unknown {
+    if (depth >= 12) return "[omitted]"
+    if (typeof input === "string") {
+      if (/^[\u0000-\u0020]*d[\t\r\n]*a[\t\r\n]*t[\t\r\n]*a[\t\r\n]*:/i.test(input)) return "[binary omitted]"
+      return toolPayload ? this.toolText(input, depth, seen) : this.text(input)
+    }
     if (typeof input === "number") return Number.isFinite(input) ? input : null
     if (typeof input === "boolean" || input === null) return input
-    if (!input || typeof input !== "object" || depth >= 12 || seen.has(input)) return "[omitted]"
+    if (!input || typeof input !== "object" || seen.has(input)) return "[omitted]"
     if (input instanceof Uint8Array || input instanceof ArrayBuffer || input instanceof Blob) return "[binary omitted]"
     if (!Array.isArray(input) && ["bytes", "base64", "blob"].includes(String((input as Record<string, unknown>).type))) return "[binary omitted]"
     seen.add(input)
     const result = Array.isArray(input)
-      ? input.slice(0, 256).map((item) => this.value(item, depth + 1, seen))
+      ? input.slice(0, 256).map((item) => this.value(item, toolPayload, depth + 1, seen))
       : Object.fromEntries(
           Object.entries(input)
             .slice(0, 256)
@@ -71,11 +75,24 @@ export class PrivacyPipeline {
                 ? "[redacted]"
                 : /^(?:data|bytes|base64|blob)$/i.test(key)
                   ? "[binary omitted]"
-                  : this.value(value, depth + 1, seen)
+                  : this.value(value, toolPayload, depth + 1, seen)
             ])
         )
     seen.delete(input)
     return result
+  }
+
+  private toolText(input: string, depth: number, seen: WeakSet<object>): string {
+    const prefix = input.trimStart()[0]
+    if (prefix !== "{" && prefix !== "[") return this.text(input)
+    if (input.length > MAX_ATTRIBUTE) return "[omitted: oversized structured text]"
+    try {
+      // OpenCode also sends a JSON serialization of structured tool output as text content.
+      const sanitized = JSON.stringify(this.value(JSON.parse(input), true, depth + 1, seen))
+      return encoder.encode(sanitized).length <= MAX_TEXT ? sanitized : "[omitted: oversized structured text]"
+    } catch {
+      return "[omitted: invalid structured text]"
+    }
   }
 
   private part(part: unknown, includeToolPayloads: boolean): Record<string, unknown> | undefined {
@@ -108,10 +125,18 @@ export class PrivacyPipeline {
         type: "tool_call",
         name: this.text(source.name),
         ...(typeof source.id === "string" ? { id: this.text(source.id) } : {}),
-        ...(includeToolPayloads && this.options.toolArguments && source.input !== undefined ? { arguments: this.value(source.input) } : {})
+        ...(includeToolPayloads && this.options.toolArguments && source.input !== undefined ? { arguments: this.value(source.input, true) } : {})
       }
-    if (source.type === "tool-result" && includeToolPayloads && this.options.toolResults && source.result !== undefined)
-      return { type: "tool_call_response", ...(typeof source.id === "string" ? { id: this.text(source.id) } : {}), response: this.value(source.result) }
+    if (source.type === "tool-result" && includeToolPayloads && this.options.toolResults && source.result !== undefined) {
+      const result = source.result
+      if (
+        result &&
+        typeof result === "object" &&
+        ((result as { type?: unknown }).type === "error" || Object.hasOwn(result, "error") || result instanceof Error)
+      )
+        return undefined
+      return { type: "tool_call_response", ...(typeof source.id === "string" ? { id: this.text(source.id) } : {}), response: this.value(result, true) }
+    }
     return undefined
   }
 
@@ -191,7 +216,7 @@ export class PrivacyPipeline {
 
   boundObject(input: unknown): Record<string, unknown> | undefined {
     try {
-      const safe = this.value(typeof input === "string" ? JSON.parse(input) : input)
+      const safe = this.value(typeof input === "string" ? JSON.parse(input) : input, true)
       if (!safe || typeof safe !== "object" || Array.isArray(safe)) return undefined
       const dropLast = (value: unknown): boolean => {
         if (Array.isArray(value)) {
