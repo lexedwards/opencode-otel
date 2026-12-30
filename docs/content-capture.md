@@ -9,9 +9,9 @@ Set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` to `SPAN_ONLY`, `EVENT_ONLY`, o
 | Plugin option under `capture` | Supported destination |
 | --- | --- |
 | `inputMessages`, `outputMessages`, `systemInstructions` | Inference span or `gen_ai.client.inference.operation.details` event. |
-| `toolArguments`, `toolResults` | Matching `execute_tool` span. No tool payload is added to inference details events. |
+| `toolArguments`, `toolResults` | Matching `execute_tool` span or opted-in input history on an inference span. Inference details events omit tool arguments and results. |
 | `toolDefinitions` | Inference span or inference details event. Opt in separately; the standard switch does not enable this category. |
-| `errorMessages`, `stackTraces` | Correlated exception events and, unless `EVENT_ONLY` is set, the failing span. Opt in separately. |
+| `errorMessages`, `stackTraces` | Failing spans unless `EVENT_ONLY` is set. Correlated exception events receive details only in `EVENT_ONLY` or `SPAN_AND_EVENT`. Stack-only capture omits error messages. Opt in to each category separately. |
 
 With no standard switch set, granular options enable capture on spans. For example, `"capture": { "inputMessages": true, "toolArguments": true }` enables only those two categories. The legacy `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` still enables messages, instructions, and tool definitions on spans unless the standard switch is set. Invalid granular options disable capture with a content-free diagnostic.
 

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import Ajv from "ajv"
 import { resolveConfig } from "../src/config"
 import { createTelemetry } from "../src/telemetry"
@@ -77,13 +78,21 @@ test("OTLP exports native GenAI arrays and maps that validate against v0.1.0", a
         ...session,
         model,
         system: [{ type: "text", text: "instructions" }, { type: "text" }],
-        messages: [{ role: "user", content: [{ type: "text", text: "query" }, { type: "text" }] }],
+        messages: [
+          { role: "user", content: [{ type: "text", text: "query" }, { type: "text" }, { type: "text", text: "Authorization: Bearer fixture-credential" }] },
+          { role: "user", content: [{ type: "media", media: { source: { type: "url", url: "DaTa:image/png;base64,FIXTURE_IMAGE" } } }] }
+        ],
         tools: { read: { input: { type: "object" } }, malformed: { input: { type: 42 } } },
         options: { temperature: 0.25, topK: 10, seed: 99, authorization: "secret-request-value" }
       },
       "primary"
     )
-    execution.toolBefore({ ...session, id: "tool", tool: "read", input: '{"path":"test","password":"hidden"}' })
+    execution.toolBefore({
+      ...session,
+      id: "tool",
+      tool: "read",
+      input: '{"path":"test","password":"hidden","attachment":" DATA:image/png;base64,FIXTURE_NESTED"}'
+    })
     execution.toolAfter({ ...session, id: "tool", tool: "read", result: { content: ["example", 5] } })
     execution.onTextEnded({ type: "session.text.ended", data: { ...step, ordinal: 0, text: "answer" } })
     execution.onModelEvent({ type: "session.step.ended", id: "end", created: 1200, data: { ...step, finish: "stop" } })
@@ -97,12 +106,20 @@ test("OTLP exports native GenAI arrays and maps that validate against v0.1.0", a
     expect(JSON.stringify(inference)).not.toContain("secret-request-value")
     expect(otlp.spans().some((span) => span.name === "invoke_agent Search Agent")).toBe(true)
     expect(tool["gen_ai.agent.name"]).toBe("Search Agent")
-    expect(inference["gen_ai.input.messages"]).toEqual([{ role: "user", parts: [{ type: "text", content: "query" }] }])
+    expect(inference["gen_ai.input.messages"]).toEqual([
+      {
+        role: "user",
+        parts: [
+          { type: "text", content: "query" },
+          { type: "text", content: "Authorization=[redacted]" }
+        ]
+      }
+    ])
     expect(inference["gen_ai.tool.definitions"]).toEqual([
       { type: "function", name: "read", parameters: { type: "object" } },
       { type: "function", name: "malformed" }
     ])
-    expect(tool["gen_ai.tool.call.arguments"]).toEqual({ path: "test", password: "[redacted]" })
+    expect(tool["gen_ai.tool.call.arguments"]).toEqual({ path: "test", password: "[redacted]", attachment: "[binary omitted]" })
     expect(tool["gen_ai.tool.call.result"]).toEqual({ content: ["example", 5] })
 
     const ajv = new Ajv({ strict: false, validateFormats: false })
@@ -133,11 +150,18 @@ for (const [mode, onSpan, onEvent] of [
 ] as const) {
   test(`OTLP routes opted-in inference content with ${mode}`, async () => {
     const otlp = receiver()
+    const toolPayloads = mode === "SPAN_AND_EVENT"
     const config = resolveConfig(
       {
         endpoint: otlp.endpoint,
         protocol: "http/json",
-        capture: { outputMessages: false, errorMessages: mode === "EVENT_ONLY", redactPatterns: ["private-id"] }
+        capture: {
+          outputMessages: false,
+          toolArguments: toolPayloads,
+          toolResults: toolPayloads,
+          errorMessages: mode === "EVENT_ONLY",
+          redactPatterns: ["private-id"]
+        }
       },
       { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: mode, OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "true" }
     )
@@ -148,7 +172,19 @@ for (const [mode, onSpan, onEvent] of [
       const step = { ...session, assistantMessageID: "message-2" }
       const model = { id: "example", providerID: "openai" }
       execution.onEvent({ type: "session.execution.started", id: "root", created: 1000, data: session }, "project")
-      execution.captureContext({ ...session, model, system: [{ type: "text", text: "system content" }], messages: [] }, "primary")
+      execution.captureContext(
+        {
+          ...session,
+          model,
+          system: [{ type: "text", text: "system content" }],
+          messages: [
+            { role: "assistant", content: [{ type: "tool-call", id: "prior-call", name: "read", input: { selection: "prior-arguments" } }] },
+            { role: "tool", content: [{ type: "tool-result", id: "prior-call", result: "prior-result" }] },
+            { role: "user", content: [{ type: "text", text: "Authorization: Basic fixture-credential" }] }
+          ]
+        },
+        "primary"
+      )
       execution.onModelEvent({ type: "session.step.started", id: "start", created: 1100, data: { ...step, model } })
       execution.toolBefore({ ...session, id: "tool", tool: "read" })
       execution.toolAfter({ ...session, id: "tool", tool: "read", status: "error", error: { message: "failed private-id", stack: "private-stack" } })
@@ -165,7 +201,19 @@ for (const [mode, onSpan, onEvent] of [
       expect(attributes(details.attributes)["gen_ai.system_instructions"]).toEqual(onEvent ? [{ type: "text", content: "system content" }] : undefined)
       expect(attributes(details.attributes)["gen_ai.response.finish_reasons"]).toEqual(["error"])
       expect(attributes(details.attributes)["error.type"]).toBe("provider.timeout")
-      expect(JSON.stringify([otlp.spans(), otlp.logs()])).not.toMatch(/category disabled|private-id|private-stack/)
+      expect(JSON.stringify([otlp.spans(), otlp.logs()])).not.toMatch(/category disabled|private-id|private-stack|fixture-credential/)
+      expect(JSON.stringify(otlp.logs())).not.toMatch(/prior-arguments|prior-result/)
+      if (toolPayloads) {
+        expect(JSON.stringify(span.attributes)).toContain("prior-arguments")
+        expect(JSON.stringify(span.attributes)).toContain("prior-result")
+      } else {
+        expect(JSON.stringify(span.attributes)).not.toMatch(/prior-arguments|prior-result/)
+      }
+      if (onEvent)
+        expect(attributes(details.attributes)["gen_ai.input.messages"]).toEqual([
+          { role: "assistant", parts: [{ type: "tool_call", id: "prior-call", name: "read" }] },
+          { role: "user", parts: [{ type: "text", content: "Authorization=[redacted]" }] }
+        ])
       const failure = otlp.logs().find((record) => record.eventName === "gen_ai.client.inference.exception")!
       expect(failure).toMatchObject({ severityNumber: 13, traceId: span.traceId, spanId: span.spanId })
       expect(attributes(failure.attributes)).toEqual({
@@ -187,3 +235,35 @@ for (const [mode, onSpan, onEvent] of [
     }
   })
 }
+
+test("stack-only capture omits the message from real exception stacks on both signals", async () => {
+  const otlp = receiver()
+  const telemetry = createTelemetry(
+    resolveConfig(
+      { endpoint: otlp.endpoint, protocol: "http/json", capture: { stackTraces: true, errorMessages: false } },
+      { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "SPAN_AND_EVENT" }
+    ),
+    "2.0.16"
+  )
+  try {
+    const c = telemetry.execution
+    const session = { sessionID: "session-stack" }
+    const error = new ToolError({ message: "synthetic-message\n    at also-private-message" })
+    expect(error.stack).toContain("synthetic-message")
+    c.onEvent({ type: "session.execution.started", id: "start", created: 1000, data: session }, "project")
+    c.toolBefore({ ...session, id: "stack-call", tool: "read" })
+    c.toolAfter({ ...session, id: "stack-call", tool: "read", status: "error", error })
+    c.onEvent({ type: "session.execution.succeeded", id: "end", created: 1300, data: session }, "project")
+    await telemetry.shutdown()
+    const span = attributes(otlp.spans().find((entry) => entry.name === "execute_tool read")!.attributes)
+    const event = attributes(otlp.logs().find((entry) => entry.eventName === "gen_ai.execute_tool.exception")!.attributes)
+    for (const exported of [span, event]) {
+      expect(exported["exception.stacktrace"]).toContain("otlp-genai.test.ts")
+      expect(exported["exception.message"]).toBeUndefined()
+      expect(JSON.stringify(exported)).not.toMatch(/synthetic-message|also-private-message/)
+    }
+  } finally {
+    await telemetry.shutdown()
+    otlp.close()
+  }
+})

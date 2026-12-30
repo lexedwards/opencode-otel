@@ -125,7 +125,7 @@ type ModelState = {
   requestAttributes?: Attributes
 }
 type CapturedContext = Partial<Record<"gen_ai.input.messages" | "gen_ai.system_instructions" | "gen_ai.tool.definitions" | "gen_ai.output.messages", Bounded>>
-type RequestContext = { model: { id: string; providerID: string }; attributes: Attributes; content: CapturedContext }
+type RequestContext = { model: { id: string; providerID: string }; attributes: Attributes; content: CapturedContext; eventInput?: Bounded }
 type CompactionState = { started: number; model: ModelState; execution?: Active }
 type Active = {
   id: string
@@ -352,13 +352,19 @@ export class ExecutionTelemetry {
   ): void {
     if (kind === "primary" && (!this.active.has(event.sessionID) || this.compactions.has(event.sessionID))) return
     const content: CapturedContext = {}
+    let eventInput: Bounded | undefined
     if (this.privacy) {
       const { options } = this.privacy
-      if (kind === "primary" && options.inputMessages) content["gen_ai.input.messages"] = this.privacy.bound(this.privacy.messages(event.messages), true)
+      if (kind === "primary" && options.inputMessages) {
+        content["gen_ai.input.messages"] = this.privacy.bound(this.privacy.messages(event.messages, this.captureMode !== "EVENT_ONLY"), true)
+        if (this.captureMode === "SPAN_AND_EVENT" && this.logger && (options.toolArguments || options.toolResults)) {
+          eventInput = this.privacy.bound(this.privacy.messages(event.messages, false), true)
+        }
+      }
       if (options.systemInstructions) content["gen_ai.system_instructions"] = this.privacy.bound(this.privacy.instructions(event.system))
       if (options.toolDefinitions) content["gen_ai.tool.definitions"] = this.privacy.bound(this.privacy.definitions(event.tools))
     }
-    const request = { model: { id: event.model.id, providerID: event.model.providerID }, attributes: requestAttributes(event.options), content }
+    const request = { model: { id: event.model.id, providerID: event.model.providerID }, attributes: requestAttributes(event.options), content, eventInput }
     const provider = this.modelProvider(event.model.providerID)
     const active =
       kind === "compaction"
@@ -379,15 +385,18 @@ export class ExecutionTelemetry {
     step.requestAttributes = request.attributes
     step.span?.setAttributes({ "gen_ai.request.model": step.model, "gen_ai.provider.name": step.provider, ...request.attributes })
     step.span?.updateName(`chat ${step.model}`)
-    this.attachContent(step, request.content)
+    this.attachContent(step, request.content, request.eventInput)
   }
 
-  private attachContent(step: ModelState, content: CapturedContext): void {
+  private attachContent(step: ModelState, content: CapturedContext, eventInput?: Bounded): void {
     for (const [key, bounded] of Object.entries(content)) {
       if (!bounded) continue
-      if ((this.captureMode === "EVENT_ONLY" || this.captureMode === "SPAN_AND_EVENT") && this.logger && bounded.value.length) {
-        step.eventContent ??= {}
-        step.eventContent[key] = bounded.value
+      if ((this.captureMode === "EVENT_ONLY" || this.captureMode === "SPAN_AND_EVENT") && this.logger) {
+        const eventValue = key === "gen_ai.input.messages" && eventInput ? eventInput.value : bounded.value
+        if (eventValue.length) {
+          step.eventContent ??= {}
+          step.eventContent[key] = eventValue
+        }
       }
       if (this.captureMode === "EVENT_ONLY") continue
       if (bounded.omittedMessages) {
@@ -400,18 +409,13 @@ export class ExecutionTelemetry {
 
   private recordException(eventName: string, span: Span | undefined, timestamp: number, type: string, error: unknown): void {
     if (!error || typeof error !== "object") return
-    const attributes: Attributes = { "exception.type": type }
-    try {
-      const source = error as { message?: unknown; stack?: unknown }
-      if (this.privacy?.options.errorMessages && typeof source.message === "string") attributes["exception.message"] = this.privacy.text(source.message)
-      if (this.privacy?.options.stackTraces && typeof source.stack === "string") attributes["exception.stacktrace"] = this.privacy.text(source.stack)
-    } catch {
-      /* fail open */
-    }
+    const details = this.privacy?.exception(error)
     if (this.captureMode !== "EVENT_ONLY") {
-      span?.setAttribute("exception.message", attributes["exception.message"])
-      span?.setAttribute("exception.stacktrace", attributes["exception.stacktrace"])
+      span?.setAttribute("exception.message", details?.message)
+      span?.setAttribute("exception.stacktrace", details?.stack)
     }
+    const eventDetails = this.captureMode === "EVENT_ONLY" || this.captureMode === "SPAN_AND_EVENT" ? details : undefined
+    const attributes: Attributes = { "exception.type": type, "exception.message": eventDetails?.message, "exception.stacktrace": eventDetails?.stack }
     this.emitLog(eventName, SeverityNumber.WARN, timestamp, span, attributes)
   }
 
@@ -712,14 +716,7 @@ export class ExecutionTelemetry {
         type: source.type,
         data: {
           sessionID: source.data.sessionID,
-          error: source.data.error
-            ? {
-                type: safeErrorType(source.data.error.type),
-                message: this.privacy?.options.errorMessages ? this.privacy.text(source.data.error.message) : "",
-                stack: this.privacy?.options.stackTraces && source.data.error.stack ? this.privacy.text(source.data.error.stack) : undefined,
-                status: source.data.error.status
-              }
-            : undefined
+          error: this.bufferedError(source.data.error)
         }
       }
     } else if (event.type.startsWith("session.step.")) {
@@ -734,13 +731,7 @@ export class ExecutionTelemetry {
           tokens: safeTokens(source.data.tokens),
           finish: knownFinishReason(source.data.finish),
           cost: source.data.cost,
-          error: source.data.error
-            ? {
-                type: safeErrorType(source.data.error.type),
-                message: this.privacy?.options.errorMessages ? this.privacy.text(source.data.error.message) : "",
-                stack: this.privacy?.options.stackTraces && source.data.error.stack ? this.privacy.text(source.data.error.stack) : undefined
-              }
-            : undefined
+          error: this.bufferedError(source.data.error)
         }
       }
     } else {
@@ -756,13 +747,7 @@ export class ExecutionTelemetry {
           tokens: safeTokens(source.data.tokens),
           cost: source.data.cost,
           text: this.privacy?.options.outputMessages && typeof source.data.text === "string" ? this.privacy.text(source.data.text) : undefined,
-          error: source.data.error
-            ? {
-                type: safeErrorType(source.data.error.type),
-                message: this.privacy?.options.errorMessages ? this.privacy.text(source.data.error.message) : "",
-                stack: this.privacy?.options.stackTraces && source.data.error.stack ? this.privacy.text(source.data.error.stack) : undefined
-              }
-            : undefined
+          error: this.bufferedError(source.data.error)
         }
       }
     }
@@ -770,6 +755,12 @@ export class ExecutionTelemetry {
     if (old) {
       if (event.created < old.created) this.pendingTerminals.set(key, safe)
     } else if (this.pendingTerminals.size < 4096) this.pendingTerminals.set(key, safe)
+  }
+
+  private bufferedError(error: ExecutionEvent["data"]["error"]): ExecutionEvent["data"]["error"] {
+    if (!error) return undefined
+    const details = this.privacy?.exception(error)
+    return { type: safeErrorType(error.type), message: details?.message ?? "", stack: details?.stack, status: error.status }
   }
 
   private takeTerminal<T extends ExecutionEvent | ModelEvent | CompactionEvent>(key: string, started: number): T | undefined {

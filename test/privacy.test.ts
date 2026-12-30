@@ -168,7 +168,7 @@ test("primary and compaction content attach only to their model spans when selec
       role: "user",
       parts: [
         { type: "text", content: "hello" },
-        { type: "tool_call", name: "search", arguments: { apiKey: "[redacted]" } }
+        { type: "tool_call", name: "search" }
       ]
     }
   ])

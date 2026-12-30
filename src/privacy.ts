@@ -14,7 +14,8 @@ export type ChatMessage = { role: "system" | "user" | "assistant" | "tool"; part
 export type Bounded = { value: unknown[]; omittedMessages: number; omittedBytes: number }
 
 const encoder = new TextEncoder()
-const credential = /^(?:authorization|password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|cookie|set-cookie)$/i
+const credential =
+  /^(?:authorization|proxy-authorization|password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|cookie|set-cookie)$/i
 const MAX_TEXT = 4096
 const MAX_ATTRIBUTE = 32768
 const byteLength = (value: unknown) => encoder.encode(JSON.stringify(value)).length
@@ -29,10 +30,13 @@ export class PrivacyPipeline {
   }
 
   text(value: string): string {
-    const credentialsRemoved = value.replace(
-      /\b(authorization|password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|cookie)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
-      "$1=[redacted]"
-    )
+    const credentialsRemoved = value
+      .replace(/\b(authorization|proxy-authorization)["']?[ \t]*[:=][^\r\n]*/gi, "$1=[redacted]")
+      .replace(
+        /\b(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credential|cookie)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+        "$1=[redacted]"
+      )
+      .replace(/\bdata:[^\s,]*,[^\s"'<>]+/gi, "[binary omitted]")
     const redacted = this.patterns.reduce((current, pattern) => current.replace(pattern, "[redacted]"), credentialsRemoved)
     if (encoder.encode(redacted).length <= MAX_TEXT) return redacted
     const suffix = "[truncated]"
@@ -48,7 +52,7 @@ export class PrivacyPipeline {
   }
 
   value(input: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
-    if (typeof input === "string") return input.startsWith("data:") ? "[binary omitted]" : this.text(input)
+    if (typeof input === "string") return /^[\u0000-\u0020]*d[\t\r\n]*a[\t\r\n]*t[\t\r\n]*a[\t\r\n]*:/i.test(input) ? "[binary omitted]" : this.text(input)
     if (typeof input === "number") return Number.isFinite(input) ? input : null
     if (typeof input === "boolean" || input === null) return input
     if (!input || typeof input !== "object" || depth >= 12 || seen.has(input)) return "[omitted]"
@@ -74,7 +78,7 @@ export class PrivacyPipeline {
     return result
   }
 
-  private part(part: unknown): Record<string, unknown> | undefined {
+  private part(part: unknown, includeToolPayloads: boolean): Record<string, unknown> | undefined {
     if (!part || typeof part !== "object") return undefined
     const source = part as Record<string, unknown>
     if (source.type === "text" && typeof source.text === "string") return { type: "text", content: this.text(source.text) }
@@ -83,9 +87,10 @@ export class PrivacyPipeline {
       const ref = media.source && typeof media.source === "object" ? (media.source as Record<string, unknown>) : media
       const mime = typeof ref.mediaType === "string" ? this.text(ref.mediaType) : undefined
       const modality = mime?.startsWith("image/") ? "image" : mime?.startsWith("audio/") ? "audio" : mime?.startsWith("video/") ? "video" : "document"
-      if (ref.type === "url" && typeof ref.url === "string" && !ref.url.startsWith("data:")) {
+      if (ref.type === "url" && typeof ref.url === "string") {
         try {
           const url = new URL(ref.url)
+          if (url.protocol === "data:") return undefined
           url.username = ""
           url.password = ""
           url.search = ""
@@ -103,24 +108,24 @@ export class PrivacyPipeline {
         type: "tool_call",
         name: this.text(source.name),
         ...(typeof source.id === "string" ? { id: this.text(source.id) } : {}),
-        arguments: this.value(source.input)
+        ...(includeToolPayloads && this.options.toolArguments && source.input !== undefined ? { arguments: this.value(source.input) } : {})
       }
-    if (source.type === "tool-result")
+    if (source.type === "tool-result" && includeToolPayloads && this.options.toolResults && source.result !== undefined)
       return { type: "tool_call_response", ...(typeof source.id === "string" ? { id: this.text(source.id) } : {}), response: this.value(source.result) }
     return undefined
   }
 
-  messages(input: unknown, role?: ChatMessage["role"]): ChatMessage[] {
+  messages(input: unknown, includeToolPayloads = true): ChatMessage[] {
     if (!Array.isArray(input)) return []
     return input.slice(-1024).flatMap((message): ChatMessage[] => {
       if (!message || typeof message !== "object") return []
       const item = message as Record<string, unknown>
-      const kind = role ?? item.role
+      const kind = item.role
       if (kind !== "user" && kind !== "assistant" && kind !== "tool" && kind !== "system") return []
       const parts: Record<string, unknown>[] = (Array.isArray(item.content) ? item.content : Array.isArray(item.parts) ? item.parts : [])
         .slice(0, 256)
         .flatMap((part) => {
-          const converted = this.part(part)
+          const converted = this.part(part, includeToolPayloads)
           return converted ? [converted] : []
         })
       return parts.length ? [{ role: kind, parts }] : []
@@ -129,9 +134,29 @@ export class PrivacyPipeline {
 
   instructions(input: unknown): Record<string, unknown>[] {
     return (Array.isArray(input) ? input : []).slice(0, 256).flatMap((part) => {
-      const converted = this.part(part)
+      const converted = this.part(part, false)
       return converted?.type === "text" ? [converted] : []
     })
+  }
+
+  exception(error: unknown): { message?: string; stack?: string } {
+    if (!error || typeof error !== "object") return {}
+    try {
+      const source = error as { message?: unknown; stack?: unknown }
+      const message = typeof source.message === "string" ? source.message : undefined
+      let stack = this.options.stackTraces && typeof source.stack === "string" ? source.stack : undefined
+      if (stack && !this.options.errorMessages) {
+        stack = stack.replaceAll("\r\n", "\n")
+        if (message) stack = stack.replaceAll(message.replaceAll("\r\n", "\n"), "")
+        stack = stack
+          .split("\n")
+          .filter((line) => /^\s+at\s/.test(line))
+          .join("\n")
+      }
+      return { message: message && this.options.errorMessages ? this.text(message) : undefined, stack: stack ? this.text(stack) : undefined }
+    } catch {
+      return {}
+    }
   }
 
   definitions(input: unknown): unknown[] {

@@ -103,9 +103,9 @@ test("stack-only capture and oversized or cyclic tool values remain bounded and 
   expect(new TextEncoder().encode(json).length).toBeLessThanOrEqual(32768)
   expect(captured.entries.length).toBeGreaterThan(0)
   expect(tool.attributes["exception.message"]).toBeUndefined()
-  expect(tool.attributes["exception.stacktrace"]).toBe("private stack [redacted]")
+  expect(tool.attributes["exception.stacktrace"]).toBeUndefined()
   const privacy = new PrivacyPipeline(config.capture)
-  expect(privacy.text("Authorization: BearerSecret password=hidden")).toBe("Authorization=[redacted] password=[redacted]")
+  expect(privacy.text("Authorization: BearerSecret password=hidden")).toBe("Authorization=[redacted]")
   const unsupported = new Proxy(
     {},
     {
