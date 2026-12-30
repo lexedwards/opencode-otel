@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import { SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { AggregationTemporality, InMemoryMetricExporter } from "@opentelemetry/sdk-metrics"
-import { InMemorySpanExporter, type SpanExporter } from "@opentelemetry/sdk-trace-base"
+import { InMemorySpanExporter, type SpanExporter } from "@opentelemetry/sdk-trace"
 import { resolveConfig } from "../src/config"
 import { createTelemetry, type ExecutionEvent } from "../src/telemetry"
 

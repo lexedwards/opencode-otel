@@ -209,8 +209,12 @@ test("opted-in context and completed text hooks attach content through the plugi
     } finally {
       if (cleanup) await cleanup()
     }
-    expect(exported.find((span) => span.name === "chat model")?.attributes["gen_ai.input.messages"]).toContain("private request")
-    expect(exported.find((span) => span.name === "chat model")?.attributes["gen_ai.output.messages"]).toContain("private response")
+    expect(exported.find((span) => span.name === "chat model")?.attributes["gen_ai.input.messages"]).toEqual([
+      { role: "user", parts: [{ type: "text", content: "private request" }] }
+    ])
+    expect(exported.find((span) => span.name === "chat model")?.attributes["gen_ai.output.messages"]).toEqual([
+      { role: "assistant", parts: [{ type: "text", content: "private response" }] }
+    ])
     expect(JSON.stringify(exported.find((span) => span.name === "invoke_agent")?.attributes)).not.toContain("private")
     expect(callbacks.size).toBe(0)
   } finally {

@@ -10,7 +10,15 @@ import { CompressionAlgorithm } from "@opentelemetry/otlp-exporter-base"
 import { createEmptyMetadata, createInsecureCredentials, createSslCredentials } from "@opentelemetry/otlp-grpc-exporter-base"
 import { resourceFromAttributes } from "@opentelemetry/resources"
 import { MeterProvider, PeriodicExportingMetricReader, type PushMetricExporter } from "@opentelemetry/sdk-metrics"
-import { BasicTracerProvider, BatchSpanProcessor, type SpanExporter } from "@opentelemetry/sdk-trace-base"
+import {
+  AlwaysOffSampler,
+  AlwaysOnSampler,
+  BatchSpanProcessor,
+  ParentBasedSampler,
+  type SpanExporter,
+  TraceIdRatioBasedSampler,
+  TracerProvider
+} from "@opentelemetry/sdk-trace"
 import { type Config, exporterSecrets, type SignalConfig } from "./config"
 import { type Bounded, PrivacyPipeline } from "./privacy"
 
@@ -328,7 +336,7 @@ export class ExecutionTelemetry {
         span.setAttribute(`opencode.${key}.omitted_messages`, bounded.omittedMessages)
         span.setAttribute(`opencode.${key}.omitted_bytes`, bounded.omittedBytes)
       }
-      if (bounded.json !== "[]") span.setAttribute(key, bounded.json)
+      if (bounded.value.length) span.setAttribute(key, bounded.value)
     }
   }
 
@@ -541,9 +549,7 @@ export class ExecutionTelemetry {
     }
     if (this.privacy?.options.outputMessages && event.type === "session.compaction.ended" && typeof event.data.text === "string") {
       this.attachContent(compaction.model.span, {
-        "gen_ai.output.messages": this.privacy.bound([
-          { role: "assistant", parts: [{ type: "text", content: this.privacy.text(event.data.text) }], finish_reason: "stop" }
-        ])
+        "gen_ai.output.messages": this.privacy.bound([{ role: "assistant", parts: [{ type: "text", content: this.privacy.text(event.data.text) }] }])
       })
     }
     this.finishModel(compaction.model, event.created, event.data, event.type === "session.compaction.failed" ? "failed" : "completed")
@@ -559,7 +565,7 @@ export class ExecutionTelemetry {
     const finish = knownFinishReason(data.finish) ?? (outcome === "interrupted" ? "interrupted" : failed && step.streaming ? "error" : undefined)
     if (step.outputParts?.size && this.privacy) {
       const parts = [...step.outputParts].sort(([a], [b]) => a - b).map(([, content]) => ({ type: "text", content }))
-      this.attachContent(step.span, { "gen_ai.output.messages": this.privacy.bound([{ role: "assistant", parts, finish_reason: finish ?? "unknown" }]) })
+      this.attachContent(step.span, { "gen_ai.output.messages": this.privacy.bound([{ role: "assistant", parts }]) })
     }
     if (finish) step.span?.setAttribute("gen_ai.response.finish_reasons", [finish])
     step.span?.setAttribute("gen_ai.provider.name", step.provider)
@@ -702,7 +708,7 @@ export class ExecutionTelemetry {
           )
         : undefined
     execution.tools.set(event.id, { started, span, name: event.tool })
-    if (span && this.privacy?.options.toolArguments) span.setAttribute("gen_ai.tool.call.arguments", this.privacy.boundValue(event.input))
+    if (span && this.privacy?.options.toolArguments) span.setAttribute("gen_ai.tool.call.arguments", this.privacy.boundObject(event.input))
   }
 
   toolAfter(event: ToolEvent): void {
@@ -721,7 +727,7 @@ export class ExecutionTelemetry {
     if (outcome === "error") tool.span?.setAttribute("error.type", "tool.error")
     if (outcome === "error") this.captureError(tool.span, event.error)
     if (outcome === "completed" && tool.span && this.privacy?.options.toolResults)
-      tool.span.setAttribute("gen_ai.tool.call.result", this.privacy.boundValue(event.result))
+      tool.span.setAttribute("gen_ai.tool.call.result", this.privacy.boundObject(event.result))
     if (outcome === "error") tool.span?.setStatus({ code: SpanStatusCode.ERROR })
     tool.span?.end(ended)
   }
@@ -925,6 +931,25 @@ export function makeExporters(config: Config, factories: Factories = httpFactori
   return result
 }
 
+function traceSampler(env = process.env) {
+  const ratio = Number(env.OTEL_TRACES_SAMPLER_ARG)
+  const probability = ratio >= 0 && ratio <= 1 ? ratio : 1
+  switch (env.OTEL_TRACES_SAMPLER?.trim().toLowerCase()) {
+    case "always_on":
+      return new AlwaysOnSampler()
+    case "always_off":
+      return new AlwaysOffSampler()
+    case "traceidratio":
+      return new TraceIdRatioBasedSampler(probability)
+    case "parentbased_always_off":
+      return new ParentBasedSampler({ root: new AlwaysOffSampler() })
+    case "parentbased_traceidratio":
+      return new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(probability) })
+    default:
+      return undefined
+  }
+}
+
 const instanceID = randomUUID()
 export function createTelemetry(
   config: Config,
@@ -935,10 +960,12 @@ export function createTelemetry(
 ) {
   const resource = resourceFromAttributes({ "service.name": "opencode", "service.version": version, "service.instance.id": instanceID })
   const traces = exporters.traces
-    ? new BasicTracerProvider({
+    ? new TracerProvider({
         resource,
+        sampler: traceSampler(),
         spanProcessors: [
-          new BatchSpanProcessor(exporters.traces, {
+          new BatchSpanProcessor({
+            exporter: exporters.traces,
             maxQueueSize: config.traces?.batchQueueSize ?? 2048,
             maxExportBatchSize: config.traces?.batchMaxSize ?? 512,
             scheduledDelayMillis: config.traces?.batchDelayMillis ?? 5000,

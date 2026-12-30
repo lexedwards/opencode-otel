@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base"
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace"
 import Ajv from "ajv"
 import { resolveConfig } from "../src/config"
 import { PrivacyPipeline } from "../src/privacy"
@@ -65,8 +65,8 @@ test("redaction precedes UTF-8 bounding, retains valid recent messages, and excl
   expect(JSON.stringify(messages)).not.toMatch(/password|apiKey|secret|private/)
   const many = Array.from({ length: 20 }, (_, i) => ({ role: "user", parts: [{ type: "text", content: `${i}:` + "a".repeat(3500) }] }))
   const bound = pipeline.bound(many, true)
-  const retained = JSON.parse(bound.json) as typeof many
-  expect(new TextEncoder().encode(bound.json).length).toBeLessThanOrEqual(32768)
+  const retained = bound.value as typeof many
+  expect(new TextEncoder().encode(JSON.stringify(retained)).length).toBeLessThanOrEqual(32768)
   expect(bound.omittedMessages).toBeGreaterThan(0)
   expect(bound.omittedBytes).toBeGreaterThan(0)
   expect(retained.at(-1)?.parts[0]?.content.startsWith("19:")).toBe(true)
@@ -163,7 +163,7 @@ test("primary and compaction content attach only to their model spans when selec
   const model = all.find((span) => span.name === "chat model")!
   const compact = all.find((span) => span.attributes["opencode.model.kind"] === "compaction")!
   expect(Object.keys(root.attributes).some((key) => key.includes("messages") || key.includes("definitions") || key.includes("instructions"))).toBe(false)
-  expect(JSON.parse(model.attributes["gen_ai.input.messages"] as string)).toEqual([
+  expect(model.attributes["gen_ai.input.messages"]).toEqual([
     {
       role: "user",
       parts: [
@@ -172,25 +172,22 @@ test("primary and compaction content attach only to their model spans when selec
       ]
     }
   ])
-  expect(JSON.parse(model.attributes["gen_ai.output.messages"] as string)).toEqual([
-    { role: "assistant", parts: [{ type: "text", content: "answer" }], finish_reason: "unknown" }
-  ])
-  expect(JSON.parse(model.attributes["gen_ai.system_instructions"] as string)).toEqual([{ type: "text", content: "system-safe" }])
-  expect(JSON.parse(model.attributes["gen_ai.tool.definitions"] as string)).toMatchObject([{ type: "function", name: "search" }])
+  expect(model.attributes["gen_ai.output.messages"]).toEqual([{ role: "assistant", parts: [{ type: "text", content: "answer" }] }])
+  expect(model.attributes["gen_ai.system_instructions"]).toEqual([{ type: "text", content: "system-safe" }])
+  expect(model.attributes["gen_ai.tool.definitions"]).toMatchObject([{ type: "function", name: "search" }])
   expect(compact.attributes["gen_ai.input.messages"]).toBeUndefined()
-  expect(JSON.parse(compact.attributes["gen_ai.output.messages"] as string)).toEqual([
-    { role: "assistant", parts: [{ type: "text", content: "summary-safe" }], finish_reason: "stop" }
-  ])
+  expect(compact.attributes["gen_ai.output.messages"]).toEqual([{ role: "assistant", parts: [{ type: "text", content: "summary-safe" }] }])
   expect(JSON.stringify(all.map((span) => span.attributes))).not.toMatch(/secret-key|incomplete transcript|private recent/)
   const ajv = new Ajv({ strict: false, validateFormats: false })
   for (const [attribute, filename] of [
     ["gen_ai.input.messages", "input-messages"],
     ["gen_ai.output.messages", "output-messages"],
-    ["gen_ai.system_instructions", "system-instructions"]
+    ["gen_ai.system_instructions", "system-instructions"],
+    ["gen_ai.tool.definitions", "tool-definitions"]
   ] as const) {
     const schema = JSON.parse(readFileSync(new URL(`./fixtures/gen-ai/${filename}.json`, import.meta.url), "utf8"))
-    expect({ attribute, valid: ajv.validate(schema, JSON.parse(model.attributes[attribute] as string)), errors: ajv.errors }).toMatchObject({ valid: true })
-    if (attribute === "gen_ai.output.messages") expect(ajv.validate(schema, JSON.parse(compact.attributes[attribute] as string))).toBe(true)
+    expect({ attribute, valid: ajv.validate(schema, model.attributes[attribute]), errors: ajv.errors }).toMatchObject({ valid: true })
+    if (attribute === "gen_ai.output.messages") expect(ajv.validate(schema, compact.attributes[attribute])).toBe(true)
   }
   await telemetry.shutdown()
 })
@@ -219,11 +216,12 @@ test("large captured input remains schema-valid on the span with oldest-message 
   c.onEvent({ type: "session.execution.succeeded", id: "end-root", created: 1400, data: { sessionID: "session" } }, "project")
   await telemetry.traces?.forceFlush()
   const attributes = spans.getFinishedSpans().find((span) => span.name === "chat model")!.attributes
-  const json = attributes["gen_ai.input.messages"] as string
+  const captured = attributes["gen_ai.input.messages"]
+  const json = JSON.stringify(captured)
   expect(new TextEncoder().encode(json).length).toBeLessThanOrEqual(32768)
   expect(attributes["opencode.gen_ai.input.messages.omitted_messages"]).toBeGreaterThan(0)
   expect(attributes["opencode.gen_ai.input.messages.omitted_bytes"]).toBeGreaterThan(0)
-  const messages = JSON.parse(json) as Array<{ role: string; parts: Array<{ content: string }> }>
+  const messages = captured as Array<{ role: string; parts: Array<{ content: string }> }>
   expect(messages.at(-1)?.parts[0]?.content.startsWith("19:")).toBe(true)
   const schema = JSON.parse(readFileSync(new URL("./fixtures/gen-ai/input-messages.json", import.meta.url), "utf8"))
   expect(new Ajv({ strict: false, validateFormats: false }).validate(schema, messages)).toBe(true)
