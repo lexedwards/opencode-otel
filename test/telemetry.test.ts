@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import { SpanKind, SpanStatusCode, trace } from "@opentelemetry/api"
 import { AggregationTemporality, InMemoryMetricExporter } from "@opentelemetry/sdk-metrics"
-import { InMemorySpanExporter, type SpanExporter } from "@opentelemetry/sdk-trace-base"
+import { InMemorySpanExporter, type SpanExporter } from "@opentelemetry/sdk-trace"
 import { resolveConfig } from "../src/config"
 import { createTelemetry, type ExecutionEvent } from "../src/telemetry"
 
@@ -26,7 +26,7 @@ test("agent root and duration are private, deduplicated and independent of globa
   expect(spans.getFinishedSpans()).toHaveLength(1)
   expect(span.name).toBe("invoke_agent")
   expect(span.kind).toBe(SpanKind.INTERNAL)
-  expect(span.status.code).toBe(SpanStatusCode.OK)
+  expect(span.status.code).toBe(SpanStatusCode.UNSET)
   expect(span.attributes["opencode.project.id"]).toBe("opaque-project")
   expect(span.attributes["opencode.workspace.id"]).toBe("opaque-workspace")
   expect(span.resource.attributes["service.name"]).toBe("opencode")
@@ -85,6 +85,54 @@ test("metrics survive always-off trace sampling", async () => {
   }
 })
 
+test("private trace SDK preserves sampler arguments and span limits from the environment", async () => {
+  const settings = {
+    OTEL_TRACES_SAMPLER: "traceidratio",
+    OTEL_TRACES_SAMPLER_ARG: " ",
+    OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT: "24",
+    OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT: "20",
+    OTEL_SPAN_EVENT_COUNT_LIMIT: "1"
+  }
+  const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]))
+  Object.assign(process.env, settings)
+  try {
+    for (const [argument, expected] of [
+      [" ", 1],
+      ["0", 0],
+      ["1", 1]
+    ] as const) {
+      process.env.OTEL_TRACES_SAMPLER_ARG = argument
+      const spans = new InMemorySpanExporter()
+      const pipeline = createTelemetry(resolveConfig({ endpoint: "https://collector.test", capture: { errorMessages: true } }, {}), "2.0.16", { traces: spans })
+      const c = pipeline.execution
+      c.onEvent(fixture("session.execution.started", "limit-start", 1000), "project")
+      for (const index of [1, 2, 3]) {
+        c.onPermissionEvent({ type: "permission.asked", id: `ask-${index}`, created: 1100, data: { sessionID: "session-1", id: `p-${index}`, action: "read" } })
+      }
+      c.onEvent(
+        {
+          ...fixture("session.execution.failed", "limit-end", 1200),
+          data: { sessionID: "session-1", error: { type: "provider.timeout", message: "m".repeat(80) } }
+        },
+        "project"
+      )
+      await pipeline.traces?.forceFlush()
+      expect(spans.getFinishedSpans()).toHaveLength(expected)
+      const [span] = spans.getFinishedSpans()
+      if (span) {
+        expect(span.attributes["exception.message"]).toBe("m".repeat(20))
+        expect(span.events).toHaveLength(1)
+      }
+      await pipeline.shutdown()
+    }
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
+
 test("failed exporters do not interrupt execution telemetry and shutdown is bounded", async () => {
   const never = new Promise<void>(() => {})
   const failing: SpanExporter = {
@@ -111,35 +159,62 @@ test("overlapping tools are root children with private, once-only outcomes and c
   let time = 1500
   const pipeline = createTelemetry(config, "2.0.16", { traces: spans, metrics }, 5000, () => time)
   pipeline.execution.onEvent(fixture("session.execution.started", "root-tool", 1000), "project")
-  pipeline.execution.toolBefore({ sessionID: "session-1", id: "call-a", tool: "shell", input: "secret /private/path" })
-  pipeline.execution.toolBefore({ sessionID: "session-1", id: "call-a", tool: "shell" })
+  pipeline.execution.onToolCalled({ sessionID: "session-1", assistantMessageID: "first", id: "call-a", executed: false })
+  pipeline.execution.toolBefore({ sessionID: "session-1", messageID: "first", id: "call-a", tool: "shell", input: "secret /private/path" })
+  pipeline.execution.toolBefore({ sessionID: "session-1", messageID: "first", id: "call-a", tool: "shell" })
+  pipeline.execution.toolBefore({ sessionID: "session-1", messageID: "first", id: "call-a", tool: "nested" })
+  pipeline.execution.toolAfter({ sessionID: "session-1", messageID: "first", id: "call-a", tool: "nested", status: "completed" })
   time = 1600
-  pipeline.execution.toolBefore({ sessionID: "session-1", id: "call-b", tool: "read" })
+  const generatedID = "tool_1234567890abcdef1234567890abcdef"
+  pipeline.execution.onToolCalled({ sessionID: "session-1", id: generatedID, executed: false })
+  pipeline.execution.toolBefore({ sessionID: "session-1", id: generatedID, tool: "read" })
   time = 1800
-  pipeline.execution.toolAfter({ sessionID: "session-1", id: "call-a", tool: "shell", status: "error", error: { message: "secret /private/path" } })
-  pipeline.execution.toolAfter({ sessionID: "session-1", id: "call-a", tool: "shell", status: "error" })
+  pipeline.execution.toolAfter({
+    sessionID: "session-1",
+    messageID: "first",
+    id: "call-a",
+    tool: "shell",
+    status: "error",
+    error: { message: "secret /private/path" }
+  })
+  pipeline.execution.toolAfter({ sessionID: "session-1", messageID: "first", id: "call-a", tool: "shell", status: "error" })
   time = 2000
-  pipeline.execution.toolAfter({ sessionID: "session-1", id: "call-b", tool: "read", status: "completed", result: "secret /private/path" })
+  pipeline.execution.toolAfter({ sessionID: "session-1", id: generatedID, tool: "read", status: "completed", result: "secret /private/path" })
+  pipeline.execution.toolBefore({ sessionID: "session-1", messageID: "second", id: "call-a", tool: "write_alias" })
+  pipeline.execution.toolAfter({ sessionID: "session-1", messageID: "second", id: "call-a", tool: "write", status: "completed" })
+  pipeline.execution.onToolCalled({ sessionID: "session-1", assistantMessageID: "second", id: "call-a", executed: false })
   pipeline.execution.onEvent(fixture("session.execution.succeeded", "end-tool", 2500), "project")
   await pipeline.traces?.forceFlush()
   await pipeline.metrics?.forceFlush()
   const completed = spans.getFinishedSpans()
-  expect(completed).toHaveLength(3)
+  expect(completed).toHaveLength(4)
   const root = completed.find((span) => span.name === "invoke_agent")!
-  const tools = completed.filter((span) => span.name === "execute_tool")
-  expect(tools).toHaveLength(2)
+  const tools = completed.filter((span) => span.name.startsWith("execute_tool "))
+  expect(tools).toHaveLength(3)
   for (const tool of tools) {
     expect(tool.parentSpanContext?.spanId).toBe(root.spanContext().spanId)
     expect(tool.kind).toBe(SpanKind.INTERNAL)
-    expect(JSON.stringify(tool.attributes)).not.toMatch(/secret|private|shell|read/)
+    expect(tool.attributes["gen_ai.tool.name"]).toBe(tool.name.slice("execute_tool ".length))
+    expect(tool.attributes["gen_ai.conversation.id"]).toBe("session-1")
+    expect(JSON.stringify(tool.attributes)).not.toMatch(/secret|private/)
   }
-  expect(tools.map((tool) => tool.status.code).sort()).toEqual([SpanStatusCode.OK, SpanStatusCode.ERROR].sort())
-  expect(tools.find((tool) => tool.status.code === SpanStatusCode.ERROR)?.attributes["error.type"]).toBe("tool.error")
+  expect(tools.map((tool) => tool.status.code).sort()).toEqual([SpanStatusCode.UNSET, SpanStatusCode.UNSET, SpanStatusCode.ERROR].sort())
+  expect(tools.find((tool) => tool.name === "execute_tool shell")?.attributes).toMatchObject({
+    "error.type": "tool.error",
+    "gen_ai.tool.call.id": "call-a"
+  })
+  expect(tools.find((tool) => tool.name === "execute_tool read")?.attributes["gen_ai.tool.call.id"]).toBeUndefined()
+  expect(tools.find((tool) => tool.name === "execute_tool write_alias")?.attributes).toMatchObject({
+    "gen_ai.tool.call.id": "call-a",
+    "opencode.tool.outcome": "completed"
+  })
   const data = metrics.getMetrics().flatMap((r) => r.scopeMetrics.flatMap((s) => s.metrics))
   const calls = data.find((metric) => metric.descriptor.name === "gen_ai.invoke_agent.tool_calls")
-  expect(calls?.dataPoints[0]?.value).toMatchObject({ sum: 2, count: 1 })
-  expect(data.some((metric) => metric.descriptor.name === "gen_ai.execute_tool.duration")).toBe(true)
-  expect(JSON.stringify(data)).not.toMatch(/secret|private|shell|read/)
+  expect(calls?.descriptor.unit).toBe("{tool_call}")
+  expect(calls?.dataPoints[0]?.value).toMatchObject({ sum: 3, count: 1 })
+  const duration = data.find((metric) => metric.descriptor.name === "gen_ai.execute_tool.duration")
+  expect(duration?.dataPoints.map((point) => point.attributes["gen_ai.tool.name"]).sort()).toEqual(["read", "shell", "write_alias"])
+  expect(JSON.stringify(data)).not.toMatch(/secret|private|session-1/)
   await pipeline.shutdown()
 })
 
@@ -151,6 +226,7 @@ test("model steps are one client span per logical call with retries, usage and p
     pipeline.execution.onModelEvent({ type, id, created, data: { sessionID: "session-1", assistantMessageID: "msg-1", ...data } } as any)
   pipeline.execution.onEvent(fixture("session.execution.started", "root-model", 1000), "project")
   send("session.step.started", "step-start", 1200, { started: 1100, model: { id: "claude-test", providerID: "anthropic" }, agent: "build" })
+  send("session.step.streamed", "first-attempt-ended", 1250, {})
   send("session.retry.scheduled", "retry-1", 1300, { attempt: 2, at: 1400, error: { type: "provider.rate-limit", message: "secret" } })
   send("session.retry.scheduled", "retry-1", 1300, { attempt: 2, at: 1400, error: { type: "provider.rate-limit", message: "secret" } })
   send("session.step.streamed", "stream-1", 1700, {})
@@ -174,28 +250,37 @@ test("model steps are one client span per logical call with retries, usage and p
     "gen_ai.provider.name": "anthropic",
     "gen_ai.request.model": "claude-test",
     "gen_ai.usage.input_tokens": 17,
-    "gen_ai.usage.output_tokens": 5,
+    "gen_ai.usage.output_tokens": 7,
+    "gen_ai.usage.reasoning.output_tokens": 2,
+    "gen_ai.response.finish_reasons": ["stop"],
+    "gen_ai.request.stream": true,
+    "gen_ai.conversation.id": "session-1",
     "opencode.gen_ai.retry.count": 1
   })
   expect(model?.events).toHaveLength(1)
   expect(JSON.stringify({ attributes: model?.attributes, events: model?.events })).not.toMatch(/secret|do not export/)
   const data = metrics.getMetrics().flatMap((r) => r.scopeMetrics.flatMap((s) => s.metrics))
   const metric = (name: string) => data.find((m) => m.descriptor.name === name)
-  expect(
-    metric("gen_ai.client.token.usage")
-      ?.dataPoints.map((p) => [p.attributes["gen_ai.token.type"], (p.value as { sum: number }).sum])
-      .sort()
-  ).toEqual([
-    ["input", 17],
-    ["output", 5]
-  ])
-  expect(metric("gen_ai.client.operation.duration")?.dataPoints[0]?.value).toMatchObject({ sum: 1.2, count: 1 })
-  expect(metric("gen_ai.client.operation.time_to_first_chunk")?.dataPoints[0]?.value).toMatchObject({ sum: 0.6, count: 1 })
+  expect(metric("gen_ai.client.inference.operation.input_tokens")?.dataPoints[0]).toMatchObject({
+    attributes: { "gen_ai.request.model": "claude-test" },
+    value: { sum: 17, count: 1 }
+  })
+  expect(metric("gen_ai.client.inference.operation.output_tokens")?.dataPoints[0]?.value).toMatchObject({ sum: 7, count: 1 })
+  expect(metric("gen_ai.client.inference.usage.output_tokens")?.dataPoints[0]).toMatchObject({
+    attributes: { "gen_ai.token.modality": "unknown" },
+    value: 7
+  })
+  expect(metric("gen_ai.client.inference.usage.reasoning.output_tokens")?.dataPoints[0]?.value).toBe(2)
+  expect(metric("gen_ai.client.inference.duration")?.dataPoints[0]?.value).toMatchObject({ sum: 0.6, count: 1 })
+  expect(metric("gen_ai.client.inference.time_to_first_chunk")).toBeUndefined()
+  expect(metric("gen_ai.client.operation.duration")).toBeUndefined()
+  expect(metric("gen_ai.client.token.usage")).toBeUndefined()
+  expect(metric("gen_ai.invoke_agent.inference_calls")?.descriptor.unit).toBe("{inference_call}")
   expect(metric("gen_ai.invoke_agent.inference_calls")?.dataPoints[0]?.value).toMatchObject({ sum: 1, count: 1 })
   expect(metric("opencode.gen_ai.cost")?.dataPoints[0]?.value).toBe(0.025)
   expect(metric("opencode.gen_ai.retry.count")?.dataPoints[0]?.value).toBe(1)
   expect(metric("gen_ai.client.operation.time_per_output_chunk")).toBeUndefined()
-  expect(JSON.stringify(data)).not.toMatch(/secret|claude-test|project/)
+  expect(JSON.stringify(data)).not.toMatch(/secret|session-1|project/)
   await pipeline.shutdown()
 })
 
@@ -240,8 +325,17 @@ test("failed and interrupted model operations end once without leaking errors or
   expect(model[1]?.attributes["opencode.model.outcome"]).toBe("abandoned")
   expect(JSON.stringify(model.map((s) => ({ attributes: s.attributes, events: s.events })))).not.toContain("private key")
   const data = metrics.getMetrics().flatMap((r) => r.scopeMetrics.flatMap((s) => s.metrics))
-  expect(data.find((m) => m.descriptor.name === "gen_ai.client.token.usage")).toBeUndefined()
-  expect(data.find((m) => m.descriptor.name === "gen_ai.invoke_agent.inference_calls")?.dataPoints[0]?.value).toMatchObject({ sum: 1 })
+  const input = data.find((m) => m.descriptor.name === "gen_ai.client.inference.operation.input_tokens")
+  expect(input?.dataPoints).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        attributes: expect.objectContaining({ "error.type": "provider.timeout" }),
+        value: expect.objectContaining({ sum: 0, count: 1 })
+      })
+    ])
+  )
+  expect(data.some((m) => m.descriptor.name.startsWith("gen_ai.client.inference.usage."))).toBe(false)
+  expect(data.find((m) => m.descriptor.name === "gen_ai.invoke_agent.inference_calls")?.dataPoints[0]?.value).toMatchObject({ sum: 2 })
   await pipeline.shutdown()
 })
 
@@ -439,7 +533,7 @@ test("compaction is a private client sibling during execution and a standalone t
   expect(compact[0]?.attributes).toMatchObject({ "gen_ai.operation.name": "chat", "gen_ai.provider.name": "anthropic", "opencode.model.kind": "compaction" })
   expect(JSON.stringify(compact.map((span) => ({ attributes: span.attributes, events: span.events })))).not.toMatch(/secret|transcript|summary/)
   const data = metrics.getMetrics().flatMap((r) => r.scopeMetrics.flatMap((s) => s.metrics))
-  expect(data.find((m) => m.descriptor.name === "gen_ai.client.operation.duration")?.dataPoints[0]?.value).toMatchObject({ count: 2 })
+  expect(data.find((m) => m.descriptor.name === "gen_ai.client.inference.duration")?.dataPoints[0]?.value).toMatchObject({ count: 2 })
   expect(data.find((m) => m.descriptor.name === "gen_ai.invoke_agent.inference_calls")?.dataPoints[0]?.value).toMatchObject({ sum: 1 })
   await pipeline.shutdown()
 })
@@ -485,6 +579,12 @@ test("configured expiry abandons stale executions and standalone compactions onc
     id: "standalone-start",
     created: 1200,
     data: { sessionID: "manual", reason: "manual", recent: "secret" }
+  })
+  pipeline.execution.onCompactionEvent({
+    type: "session.compaction.delta",
+    id: "standalone-output",
+    created: 1250,
+    data: { sessionID: "manual", reason: "manual" }
   })
   now = 5900
   pipeline.execution.expire()
@@ -544,6 +644,6 @@ test("terminal events arriving before starts are correlated once when timestamps
   expect(spans.getFinishedSpans()).toHaveLength(4)
   expect(spans.getFinishedSpans().filter((span) => span.kind === SpanKind.CLIENT)).toHaveLength(2)
   const data = metrics.getMetrics().flatMap((r) => r.scopeMetrics.flatMap((s) => s.metrics))
-  expect(data.find((m) => m.descriptor.name === "gen_ai.client.operation.duration")?.dataPoints[0]?.value).toMatchObject({ count: 2 })
+  expect(data.find((m) => m.descriptor.name === "gen_ai.client.inference.duration")?.dataPoints[0]?.value).toMatchObject({ count: 2 })
   await pipeline.shutdown()
 })

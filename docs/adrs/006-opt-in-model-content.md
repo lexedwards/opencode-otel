@@ -1,6 +1,6 @@
 ---
 name: Opt-in model content capture
-status: accepted
+status: superseded by 008-structured-content-routing
 ---
 # Opt-in model content capture
 

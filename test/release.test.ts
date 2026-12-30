@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { AggregationTemporality, InMemoryMetricExporter } from "@opentelemetry/sdk-metrics"
-import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base"
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace"
 import { resolveConfig } from "../src/config"
 import { createTelemetry } from "../src/telemetry"
 

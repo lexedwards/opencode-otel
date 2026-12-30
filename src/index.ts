@@ -1,7 +1,15 @@
 import { Plugin } from "@opencode/plugin"
 import { createRegistry, establishConfig, resolveConfig } from "./config"
 import { injectTraceHeaders } from "./propagation"
-import { type CompactionEvent, createTelemetry, type ExecutionEvent, type ModelEvent, type PermissionEvent, type SessionRelationEvent } from "./telemetry"
+import {
+  type CompactionEvent,
+  createTelemetry,
+  type ExecutionEvent,
+  type ModelEvent,
+  type PermissionEvent,
+  type SessionRelationEvent,
+  type ToolCalledEvent
+} from "./telemetry"
 
 const registry = createRegistry()
 let pipeline: ReturnType<typeof createTelemetry> | undefined
@@ -20,10 +28,10 @@ export default Plugin.define({
     const instance = establishConfig(registry, proposed)
     for (const diagnostic of proposed.diagnostics) console.info(`[opencode-otel] ${diagnostic}`)
     if (instance.diagnostic) console.info(`[opencode-otel] ${instance.diagnostic}`)
-    if (!pipeline && (instance.config.traces || instance.config.metrics)) {
+    if (!pipeline && (instance.config.traces || instance.config.metrics || instance.config.logs)) {
       try {
         const created = createTelemetry(instance.config, ctx.app.version)
-        if (created.traces || created.metrics) pipeline = created
+        if (created.traces || created.metrics || created.logs) pipeline = created
       } catch {
         console.info("[opencode-otel] Telemetry initialization failed; export disabled")
       }
@@ -31,11 +39,27 @@ export default Plugin.define({
     const controller = new AbortController()
     const hooks: { dispose(): Promise<void> }[] = []
     if (pipeline) {
+      const agentsByID = new Map<string, { agentName: string; agentDescription?: string }>()
+      void (async () => {
+        try {
+          const agents = await ctx.agent?.list()
+          for (const agent of agents?.data.slice(0, 512) ?? []) {
+            if (agent.name && agent.name.length <= 128) {
+              agentsByID.set(agent.id, {
+                agentName: agent.name,
+                agentDescription: agent.description && agent.description.length <= 16384 ? agent.description : undefined
+              })
+            }
+          }
+        } catch {
+          /* fail open */
+        }
+      })()
       try {
         hooks.push(
           await ctx.tool.hook("execute.before", (event) => {
             try {
-              pipeline?.execution.toolBefore(event)
+              pipeline?.execution.toolBefore({ ...event, ...agentsByID.get(event.agent) })
             } catch {
               /* fail open */
             }
@@ -89,7 +113,7 @@ export default Plugin.define({
           propagationFailure()
         }
       }
-      if (Object.entries(instance.config.capture).some(([key, value]) => !key.startsWith("redact") && value === true)) {
+      {
         const registrations: { dispose(): Promise<void> }[] = []
         try {
           registrations.push(
@@ -119,7 +143,7 @@ export default Plugin.define({
               /* fail open */
             }
           }
-          console.info("[opencode-otel] Content capture hooks unavailable; capture disabled")
+          console.info("[opencode-otel] Request context hooks unavailable; request attributes and context capture disabled")
         }
       }
       void (async () => {
@@ -130,11 +154,12 @@ export default Plugin.define({
               !(
                 eventType.startsWith("session.execution.") ||
                 eventType.startsWith("session.step.") ||
-                ["session.compaction.started", "session.compaction.ended", "session.compaction.failed"].includes(eventType) ||
+                eventType.startsWith("session.compaction.") ||
                 eventType === "session.retry.scheduled" ||
                 eventType === "session.created" ||
                 eventType === "session.forked" ||
                 eventType === "session.text.ended" ||
+                eventType === "session.tool.called" ||
                 eventType === "permission.asked" ||
                 eventType === "permission.replied"
               )
@@ -145,12 +170,17 @@ export default Plugin.define({
               if (event.type.startsWith("session.execution.")) pipeline?.execution.onEvent(event as ExecutionEvent, ctx.location.project.id)
               else if (event.type === "session.created" || event.type === "session.forked") pipeline?.execution.onSessionRelation(event as SessionRelationEvent)
               else if (event.type.startsWith("permission.")) pipeline?.execution.onPermissionEvent(event as PermissionEvent)
+              else if (eventType === "session.tool.called") pipeline?.execution.onToolCalled(event.data as ToolCalledEvent)
               else if (eventType === "session.text.ended")
                 pipeline?.execution.onTextEnded(
                   event as { type: "session.text.ended"; data: { sessionID: string; assistantMessageID: string; ordinal: number; text: string } }
                 )
               else if (event.type.startsWith("session.compaction.")) pipeline?.execution.onCompactionEvent(event as CompactionEvent)
-              else pipeline?.execution.onModelEvent(event as ModelEvent)
+              else {
+                const model = event as ModelEvent
+                const agent = model.data.agent && agentsByID.get(model.data.agent)
+                pipeline?.execution.onModelEvent(agent ? { ...model, data: { ...model.data, ...agent } } : model)
+              }
             } catch {
               /* fail open */
             }

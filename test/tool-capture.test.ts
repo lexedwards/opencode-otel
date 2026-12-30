@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base"
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace"
 import { resolveConfig } from "../src/config"
 import { PrivacyPipeline } from "../src/privacy"
 import { createTelemetry } from "../src/telemetry"
@@ -31,8 +31,8 @@ test("default tool and failed model spans retain status without payload or excep
   c.onEvent({ type: "session.execution.failed", id: "end", created: 1300, data: { sessionID: "session", error } }, "project")
   await telemetry.traces?.forceFlush()
   const all = spans.getFinishedSpans()
-  expect(all.find((span) => span.name === "chat model")?.attributes["error.type"]).toBe("unknown")
-  expect(all.find((span) => span.name === "execute_tool")?.attributes["error.type"]).toBe("tool.error")
+  expect(all.find((span) => span.name === "chat model")?.attributes["error.type"]).toBe("_OTHER")
+  expect(all.find((span) => span.name === "execute_tool shell")?.attributes["error.type"]).toBe("tool.error")
   expect(JSON.stringify(all.map((span) => span.attributes))).not.toMatch(
     /private|gen_ai.tool.call.arguments|gen_ai.tool.call.result|exception.message|exception.stacktrace/
   )
@@ -68,10 +68,10 @@ test("tool payload and exception opt-ins stay on the relevant spans and redact b
   const tool = all.find((span) => span.attributes["gen_ai.tool.call.result"])!
   const model = all.find((span) => span.name === "chat model")!
   const root = all.find((span) => span.name === "invoke_agent")!
-  const argument = tool.attributes["gen_ai.tool.call.arguments"] as string
-  const result = tool.attributes["gen_ai.tool.call.result"] as string
-  expect(JSON.parse(argument)).toMatchObject({ nested: { password: "[redacted]", apiKey: "[redacted]", harmless: "[redacted]" } })
-  expect(JSON.parse(result)).toMatchObject({ value: { nested: { password: "[redacted]" } } })
+  const argument = tool.attributes["gen_ai.tool.call.arguments"]
+  const result = tool.attributes["gen_ai.tool.call.result"]
+  expect(argument).toMatchObject({ nested: { password: "[redacted]", apiKey: "[redacted]", harmless: "[redacted]" } })
+  expect(result).toMatchObject({ value: { nested: { password: "[redacted]" } } })
   expect(JSON.stringify(all.map((span) => span.attributes))).not.toMatch(/private-password|private-key|bearer-123|INLINE_BINARY|private stack/)
   expect(root.attributes["gen_ai.tool.call.arguments"]).toBeUndefined()
   expect(model.attributes["gen_ai.tool.call.result"]).toBeUndefined()
@@ -97,15 +97,15 @@ test("stack-only capture and oversized or cyclic tool values remain bounded and 
   c.toolAfter({ sessionID: "session", id: "tool", tool: "shell", status: "error", error })
   c.onEvent({ type: "session.execution.succeeded", id: "end", created: 1300, data: { sessionID: "session" } }, "project")
   await telemetry.traces?.forceFlush()
-  const tool = spans.getFinishedSpans().find((span) => span.name === "execute_tool")!
-  const json = tool.attributes["gen_ai.tool.call.arguments"] as string
+  const tool = spans.getFinishedSpans().find((span) => span.name === "execute_tool shell")!
+  const captured = tool.attributes["gen_ai.tool.call.arguments"] as { entries: string[] }
+  const json = JSON.stringify(captured)
   expect(new TextEncoder().encode(json).length).toBeLessThanOrEqual(32768)
-  expect(() => JSON.parse(json)).not.toThrow()
-  expect((JSON.parse(json) as { entries: string[] }).entries.length).toBeGreaterThan(0)
+  expect(captured.entries.length).toBeGreaterThan(0)
   expect(tool.attributes["exception.message"]).toBeUndefined()
-  expect(tool.attributes["exception.stacktrace"]).toBe("private stack [redacted]")
+  expect(tool.attributes["exception.stacktrace"]).toBeUndefined()
   const privacy = new PrivacyPipeline(config.capture)
-  expect(privacy.text("Authorization: BearerSecret password=hidden")).toBe("Authorization=[redacted] password=[redacted]")
+  expect(privacy.text("Authorization: BearerSecret password=hidden")).toBe("Authorization=[redacted]")
   const unsupported = new Proxy(
     {},
     {
@@ -114,8 +114,9 @@ test("stack-only capture and oversized or cyclic tool values remain bounded and 
       }
     }
   )
-  expect(JSON.parse(privacy.boundValue(unsupported))).toBe("[omitted: unsupported or oversized]")
-  expect(JSON.parse(privacy.boundValue(42))).toBe(42)
-  expect(JSON.parse(privacy.boundValue(null))).toBeNull()
+  expect(privacy.boundObject(unsupported)).toBeUndefined()
+  expect(privacy.boundObject(42)).toBeUndefined()
+  expect(privacy.boundObject(null)).toBeUndefined()
+  expect(privacy.boundObject('{"token":"hidden"}')).toEqual({ token: "[redacted]" })
   await telemetry.shutdown()
 })

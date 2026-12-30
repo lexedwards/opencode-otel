@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { createTraceState, SpanKind, trace } from "@opentelemetry/api"
-import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base"
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace"
 import { resolveConfig } from "../src/config"
 import { injectTraceHeaders } from "../src/propagation"
 import { createTelemetry } from "../src/telemetry"

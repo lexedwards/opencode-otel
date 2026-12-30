@@ -92,12 +92,12 @@ test("provider request hooks are opt-in, propagate an active model context, and 
     }) as unknown as Plugin.Context
   try {
     const defaultCleanup = await plugin.setup(context(false))
-    expect(registered.size).toBe(0)
+    expect([...registered.keys()].sort()).toEqual(["compaction", "context"])
     if (defaultCleanup) await defaultCleanup()
 
     const cleanup = await plugin.setup(context(true))
     try {
-      expect([...registered.keys()].sort()).toEqual(["experimental.ws.handshake", "http.request"])
+      expect([...registered.keys()].sort()).toEqual(["compaction", "context", "experimental.ws.handshake", "http.request"])
       for (let i = 0; i < 8; i++) await Promise.resolve()
       const http = registered.get("http.request")!
       const request = new Request("https://provider.test", { headers: { authorization: "Bearer private" } })
@@ -152,6 +152,11 @@ test("opted-in context and completed text hooks attach content through the plugi
     app: { version: "2.0.16" },
     options: { traces: { endpoint: "https://collector.test/v1/traces" }, capture: { inputMessages: true, outputMessages: true } },
     location: { directory: "/workspace", project: { id: "project" } },
+    agent: {
+      async list() {
+        return { data: [{ id: "research", name: "Research Agent", description: "Find sources. Authorization: Bearer fixture-secret" }] }
+      }
+    },
     tool: {
       async hook() {
         return { async dispose() {} }
@@ -177,7 +182,7 @@ test("opted-in context and completed text hooks attach content through the plugi
               type: "session.step.started",
               id: "step",
               created: 1100,
-              data: { sessionID: "session", assistantMessageID: "msg", model: { id: "model", providerID: "openai" } }
+              data: { sessionID: "session", assistantMessageID: "msg", model: { id: "model", providerID: "openai" }, agent: "research" }
             }
             yield {
               type: "session.text.ended",
@@ -209,9 +214,18 @@ test("opted-in context and completed text hooks attach content through the plugi
     } finally {
       if (cleanup) await cleanup()
     }
-    expect(exported.find((span) => span.name === "chat model")?.attributes["gen_ai.input.messages"]).toContain("private request")
-    expect(exported.find((span) => span.name === "chat model")?.attributes["gen_ai.output.messages"]).toContain("private response")
-    expect(JSON.stringify(exported.find((span) => span.name === "invoke_agent")?.attributes)).not.toContain("private")
+    expect(exported.find((span) => span.name === "chat model")?.attributes["gen_ai.input.messages"]).toEqual([
+      { role: "user", parts: [{ type: "text", content: "private request" }] }
+    ])
+    expect(exported.find((span) => span.name === "chat model")?.attributes["gen_ai.output.messages"]).toEqual([
+      { role: "assistant", parts: [{ type: "text", content: "private response" }] }
+    ])
+    const root = exported.find((span) => span.name === "invoke_agent Research Agent")!
+    expect(root.attributes).toMatchObject({
+      "gen_ai.agent.name": "Research Agent",
+      "gen_ai.agent.description": "Find sources. Authorization=[redacted]"
+    })
+    expect(JSON.stringify(root.attributes)).not.toMatch(/private|fixture-secret/)
     expect(callbacks.size).toBe(0)
   } finally {
     advance()

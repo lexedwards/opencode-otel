@@ -9,10 +9,13 @@ flowchart LR
     requests[Session hooks] --> coordinator
     coordinator --> traces[Private tracer provider]
     coordinator --> metrics[Private meter provider]
+    coordinator --> logs[Private logger provider]
     traces --> batch[Bounded span batch]
     metrics --> periodic[Periodic metric export]
+    logs --> logbatch[Bounded log batch]
     batch --> otlp[Configured OTLP transport]
     periodic --> otlp
+    logbatch --> otlp
 ```
 
 - First plugin instance starts one process-local pipeline; the last instance shuts it down (five-second limit). No global provider is registered.
@@ -26,7 +29,7 @@ flowchart LR
 flowchart TB
     subgraph A[Trace A]
         root["invoke_agent"] --> model["chat: primary"]
-        root --> tool["execute_tool"]
+        root --> tool["execute_tool: tool name"]
         root --> compact["chat: compaction"]
     end
     subgraph B[Trace B]
@@ -42,4 +45,4 @@ flowchart TB
 - Model retries enrich one logical span; terminal events end the root and measure duration even when tracing is sampled away. No ambient context is used.
 - Execution, model, compaction, relation-hint, and buffered-terminal state expire after 24 hours by default (`executionExpiryMillis`). An unref'd cleanup timer runs at least once per minute; stale spans end as abandoned. The span batch is bounded.
 
-**Verification limit:** in-memory unit tests only; no launched OpenCode or Collector interoperability test.
+Verification includes in-memory tests and a loopback OTLP receiver. It does not launch OpenCode or a Collector.
