@@ -1,7 +1,15 @@
 import { Plugin } from "@opencode/plugin"
 import { createRegistry, establishConfig, resolveConfig } from "./config"
 import { injectTraceHeaders } from "./propagation"
-import { type CompactionEvent, createTelemetry, type ExecutionEvent, type ModelEvent, type PermissionEvent, type SessionRelationEvent } from "./telemetry"
+import {
+  type CompactionEvent,
+  createTelemetry,
+  type ExecutionEvent,
+  type ModelEvent,
+  type PermissionEvent,
+  type SessionRelationEvent,
+  type ToolCalledEvent
+} from "./telemetry"
 
 const registry = createRegistry()
 let pipeline: ReturnType<typeof createTelemetry> | undefined
@@ -135,6 +143,7 @@ export default Plugin.define({
                 eventType === "session.created" ||
                 eventType === "session.forked" ||
                 eventType === "session.text.ended" ||
+                eventType === "session.tool.called" ||
                 eventType === "permission.asked" ||
                 eventType === "permission.replied"
               )
@@ -145,6 +154,7 @@ export default Plugin.define({
               if (event.type.startsWith("session.execution.")) pipeline?.execution.onEvent(event as ExecutionEvent, ctx.location.project.id)
               else if (event.type === "session.created" || event.type === "session.forked") pipeline?.execution.onSessionRelation(event as SessionRelationEvent)
               else if (event.type.startsWith("permission.")) pipeline?.execution.onPermissionEvent(event as PermissionEvent)
+              else if (eventType === "session.tool.called") pipeline?.execution.onToolCalled(event.data as ToolCalledEvent)
               else if (eventType === "session.text.ended")
                 pipeline?.execution.onTextEnded(
                   event as { type: "session.text.ended"; data: { sessionID: string; assistantMessageID: string; ordinal: number; text: string } }

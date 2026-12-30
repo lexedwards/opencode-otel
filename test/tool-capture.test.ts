@@ -31,8 +31,8 @@ test("default tool and failed model spans retain status without payload or excep
   c.onEvent({ type: "session.execution.failed", id: "end", created: 1300, data: { sessionID: "session", error } }, "project")
   await telemetry.traces?.forceFlush()
   const all = spans.getFinishedSpans()
-  expect(all.find((span) => span.name === "chat model")?.attributes["error.type"]).toBe("unknown")
-  expect(all.find((span) => span.name === "execute_tool")?.attributes["error.type"]).toBe("tool.error")
+  expect(all.find((span) => span.name === "chat model")?.attributes["error.type"]).toBe("_OTHER")
+  expect(all.find((span) => span.name === "execute_tool shell")?.attributes["error.type"]).toBe("tool.error")
   expect(JSON.stringify(all.map((span) => span.attributes))).not.toMatch(
     /private|gen_ai.tool.call.arguments|gen_ai.tool.call.result|exception.message|exception.stacktrace/
   )
@@ -97,7 +97,7 @@ test("stack-only capture and oversized or cyclic tool values remain bounded and 
   c.toolAfter({ sessionID: "session", id: "tool", tool: "shell", status: "error", error })
   c.onEvent({ type: "session.execution.succeeded", id: "end", created: 1300, data: { sessionID: "session" } }, "project")
   await telemetry.traces?.forceFlush()
-  const tool = spans.getFinishedSpans().find((span) => span.name === "execute_tool")!
+  const tool = spans.getFinishedSpans().find((span) => span.name === "execute_tool shell")!
   const json = tool.attributes["gen_ai.tool.call.arguments"] as string
   expect(new TextEncoder().encode(json).length).toBeLessThanOrEqual(32768)
   expect(() => JSON.parse(json)).not.toThrow()
