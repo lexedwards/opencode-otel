@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs"
 import type { CaptureOptions } from "./privacy"
 
 export type Protocol = "http/protobuf" | "http/json" | "grpc"
-export type Signal = "traces" | "metrics"
+export type Signal = "traces" | "metrics" | "logs"
+export type CaptureMode = "NO_CONTENT" | "SPAN_ONLY" | "EVENT_ONLY" | "SPAN_AND_EVENT"
 export type SignalOptions = {
   endpoint?: string
   protocol?: Protocol
@@ -22,6 +23,7 @@ export type SignalOptions = {
 export type Options = SignalOptions & {
   traces?: SignalOptions
   metrics?: SignalOptions
+  logs?: SignalOptions | false
   providerNames?: Record<string, string>
   executionExpiryMillis?: number
   propagateTraceContext?: boolean
@@ -43,10 +45,12 @@ export type SignalConfig = Required<Pick<SignalOptions, "endpoint" | "protocol" 
 export type Config = {
   traces?: SignalConfig
   metrics?: SignalConfig
+  logs?: SignalConfig
   providerNames?: Record<string, string>
   executionExpiryMillis: number
   propagateTraceContext: boolean
   capture: CaptureOptions
+  captureMode: CaptureMode
   diagnostics: string[]
 }
 type Environment = Record<string, string | undefined>
@@ -127,6 +131,7 @@ function endpoint(value: unknown, field: string, generic: boolean, signal: Signa
 }
 
 function resolveSignal(signal: Signal, options: Record<string, unknown>, env: Environment): SignalConfig | undefined {
+  if (signal === "logs" && (options.logs === false || (options.logs === undefined && env.OTEL_LOGS_EXPORTER?.trim().toLowerCase() === "none"))) return
   const scoped = record(options[signal])
   const prefix = `OTEL_EXPORTER_OTLP_${signal.toUpperCase()}_`
   const generic = "OTEL_EXPORTER_OTLP_"
@@ -202,15 +207,20 @@ function resolveSignal(signal: Signal, options: Record<string, unknown>, env: En
     if (!Number.isSafeInteger(result) || result <= 0) throw Error(field)
     return result
   }
+  const batchPrefix = signal === "logs" ? "OTEL_BLRP_" : "OTEL_BSP_"
   const batchQueueSize =
-    signal === "traces" ? positive(scoped.batchQueueSize ?? options.batchQueueSize ?? env.OTEL_BSP_MAX_QUEUE_SIZE ?? 2048, "batch queue") : undefined
+    signal !== "metrics" ? positive(scoped.batchQueueSize ?? options.batchQueueSize ?? env[batchPrefix + "MAX_QUEUE_SIZE"] ?? 2048, "batch queue") : undefined
   const batchMaxSize =
-    signal === "traces" ? positive(scoped.batchMaxSize ?? options.batchMaxSize ?? env.OTEL_BSP_MAX_EXPORT_BATCH_SIZE ?? 512, "batch size") : undefined
+    signal !== "metrics" ? positive(scoped.batchMaxSize ?? options.batchMaxSize ?? env[batchPrefix + "MAX_EXPORT_BATCH_SIZE"] ?? 512, "batch size") : undefined
   if (batchQueueSize !== undefined && batchMaxSize !== undefined && batchMaxSize > batchQueueSize) throw Error("batch size")
   const batchDelayMillis =
-    signal === "traces" ? positive(scoped.batchDelayMillis ?? options.batchDelayMillis ?? env.OTEL_BSP_SCHEDULE_DELAY ?? 5000, "batch delay") : undefined
+    signal !== "metrics"
+      ? positive(scoped.batchDelayMillis ?? options.batchDelayMillis ?? env[batchPrefix + "SCHEDULE_DELAY"] ?? (signal === "logs" ? 1000 : 5000), "batch delay")
+      : undefined
   const batchTimeoutMillis =
-    signal === "traces" ? positive(scoped.batchTimeoutMillis ?? options.batchTimeoutMillis ?? env.OTEL_BSP_EXPORT_TIMEOUT ?? 30000, "batch timeout") : undefined
+    signal !== "metrics"
+      ? positive(scoped.batchTimeoutMillis ?? options.batchTimeoutMillis ?? env[batchPrefix + "EXPORT_TIMEOUT"] ?? 30000, "batch timeout")
+      : undefined
   const exportIntervalMillis =
     signal === "metrics"
       ? positive(scoped.exportIntervalMillis ?? options.exportIntervalMillis ?? env.OTEL_METRIC_EXPORT_INTERVAL ?? 60000, "metric interval")
@@ -240,18 +250,21 @@ function resolveSignal(signal: Signal, options: Record<string, unknown>, env: En
 }
 
 export function resolveConfig(options: unknown, env: Environment = process.env): Config {
-  const umbrella = env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT?.toLowerCase() === "true"
+  const mode = env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT?.trim().toUpperCase()
+  const legacy = mode === undefined && env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT?.toLowerCase() === "true"
+  const optedIn = mode === "SPAN_ONLY" || mode === "EVENT_ONLY" || mode === "SPAN_AND_EVENT"
   const config: Config = {
     diagnostics: [],
     executionExpiryMillis: 24 * 60 * 60_000,
     propagateTraceContext: false,
+    captureMode: optedIn ? mode : mode === undefined ? "SPAN_ONLY" : "NO_CONTENT",
     capture: {
-      inputMessages: umbrella,
-      outputMessages: umbrella,
-      systemInstructions: umbrella,
-      toolDefinitions: umbrella,
-      toolArguments: false,
-      toolResults: false,
+      inputMessages: optedIn || legacy,
+      outputMessages: optedIn || legacy,
+      systemInstructions: optedIn || legacy,
+      toolDefinitions: legacy,
+      toolArguments: optedIn,
+      toolResults: optedIn,
       errorMessages: false,
       stackTraces: false,
       redactKeys: [],
@@ -281,6 +294,9 @@ export function resolveConfig(options: unknown, env: Environment = process.env):
       config.capture[key] = [...capture[key]]
     }
     for (const expression of config.capture.redactPatterns) new RegExp(expression, "gu")
+    if (config.captureMode === "NO_CONTENT") {
+      for (const key of ["inputMessages", "outputMessages", "systemInstructions", "toolArguments", "toolResults"] as const) config.capture[key] = false
+    }
   } catch {
     config.capture = {
       inputMessages: false,
@@ -325,15 +341,16 @@ export function resolveConfig(options: unknown, env: Environment = process.env):
   } catch {
     config.diagnostics.push("Provider name overrides invalid; defaults used")
   }
-  for (const signal of ["traces", "metrics"] as const) {
+  for (const signal of ["traces", "metrics", "logs"] as const) {
     try {
       config[signal] = resolveSignal(signal, record(options), env)
     } catch (error) {
       const field = error instanceof Error && /^[a-z ]+( reference)?$/.test(error.message) ? error.message : "setting"
-      config.diagnostics.push(`${signal === "traces" ? "Traces" : "Metrics"} configuration invalid (${field}); signal disabled`)
+      config.diagnostics.push(`${signal[0].toUpperCase()}${signal.slice(1)} configuration invalid (${field}); signal disabled`)
     }
   }
-  if (!config.traces && !config.metrics && config.diagnostics.length === 0) config.diagnostics.push("No OTLP endpoint configured; telemetry is inactive")
+  if (!config.traces && !config.metrics && !config.logs && config.diagnostics.length === 0)
+    config.diagnostics.push("No OTLP endpoint configured; telemetry is inactive")
   return config
 }
 
@@ -347,12 +364,15 @@ export function establishConfig(registry: Registry, proposed: Config): { config:
     JSON.stringify([
       config.traces,
       config.metrics,
+      config.logs,
       config.providerNames,
       config.executionExpiryMillis,
       config.propagateTraceContext,
       config.capture,
+      config.captureMode,
       config.traces && exporterSecrets(config.traces),
-      config.metrics && exporterSecrets(config.metrics)
+      config.metrics && exporterSecrets(config.metrics),
+      config.logs && exporterSecrets(config.logs)
     ])
   const diagnostic =
     registry.current && fingerprint(registry.current) !== fingerprint(proposed)

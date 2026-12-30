@@ -118,3 +118,67 @@ test("OTLP exports native GenAI arrays and maps that validate against v0.1.0", a
     otlp.close()
   }
 })
+
+for (const [mode, onSpan, onEvent] of [
+  ["NO_CONTENT", false, false],
+  ["span_only", true, false],
+  ["EVENT_ONLY", false, true],
+  ["SPAN_AND_EVENT", true, true],
+  ["invalid", false, false]
+] as const) {
+  test(`OTLP routes opted-in inference content with ${mode}`, async () => {
+    const otlp = receiver()
+    const config = resolveConfig(
+      {
+        endpoint: otlp.endpoint,
+        protocol: "http/json",
+        capture: { outputMessages: false, errorMessages: mode === "EVENT_ONLY", redactPatterns: ["private-id"] }
+      },
+      { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: mode, OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "true" }
+    )
+    const telemetry = createTelemetry(config, "2.0.16")
+    try {
+      const execution = telemetry.execution
+      const session = { sessionID: "session-2" }
+      const step = { ...session, assistantMessageID: "message-2" }
+      const model = { id: "example", providerID: "openai" }
+      execution.onEvent({ type: "session.execution.started", id: "root", created: 1000, data: session }, "project")
+      execution.captureContext({ ...session, model, system: [{ type: "text", text: "system content" }], messages: [] }, "primary")
+      execution.onModelEvent({ type: "session.step.started", id: "start", created: 1100, data: { ...step, model } })
+      execution.toolBefore({ ...session, id: "tool", tool: "read" })
+      execution.toolAfter({ ...session, id: "tool", tool: "read", status: "error", error: { message: "failed private-id", stack: "private-stack" } })
+      execution.onTextEnded({ type: "session.text.ended", data: { ...step, ordinal: 0, text: "category disabled" } })
+      const error = { type: "provider.timeout", message: "private-id" }
+      execution.onModelEvent({ type: "session.step.failed", id: "end", created: 1200, data: { ...step, error } })
+      execution.onEvent({ type: "session.execution.failed", id: "root-end", created: 1300, data: { ...session, error } }, "project")
+      await telemetry.shutdown()
+
+      const span = otlp.spans().find((span) => span.name === "chat example")!
+      const details = otlp.logs().find((record) => record.eventName === "gen_ai.client.inference.operation.details")!
+      expect(details).toMatchObject({ severityNumber: 5, traceId: span.traceId, spanId: span.spanId })
+      expect(attributes(span.attributes)["gen_ai.system_instructions"]).toEqual(onSpan ? [{ type: "text", content: "system content" }] : undefined)
+      expect(attributes(details.attributes)["gen_ai.system_instructions"]).toEqual(onEvent ? [{ type: "text", content: "system content" }] : undefined)
+      expect(attributes(details.attributes)["gen_ai.response.finish_reasons"]).toEqual(["error"])
+      expect(attributes(details.attributes)["error.type"]).toBe("provider.timeout")
+      expect(JSON.stringify([otlp.spans(), otlp.logs()])).not.toMatch(/category disabled|private-id|private-stack/)
+      const failure = otlp.logs().find((record) => record.eventName === "gen_ai.client.inference.exception")!
+      expect(failure).toMatchObject({ severityNumber: 13, traceId: span.traceId, spanId: span.spanId })
+      expect(attributes(failure.attributes)).toEqual({
+        "exception.type": "provider.timeout",
+        ...(mode === "EVENT_ONLY" ? { "exception.message": "[redacted]" } : {})
+      })
+      expect(otlp.logs().some((record) => record.eventName === "gen_ai.invoke_agent.exception")).toBe(true)
+      const tool = otlp.spans().find((entry) => entry.name === "execute_tool read")!
+      const toolError = otlp.logs().find((record) => record.eventName === "gen_ai.execute_tool.exception")!
+      expect(toolError).toMatchObject({ severityNumber: 13, traceId: tool.traceId, spanId: tool.spanId })
+      expect(attributes(toolError.attributes)).toEqual({
+        "exception.type": "tool.error",
+        ...(mode === "EVENT_ONLY" ? { "exception.message": "failed [redacted]" } : {})
+      })
+      expect(attributes(tool.attributes)["exception.message"]).toBeUndefined()
+    } finally {
+      await telemetry.shutdown()
+      otlp.close()
+    }
+  })
+}

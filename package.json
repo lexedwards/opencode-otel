@@ -28,6 +28,7 @@
     "@opentelemetry/resources": "3.2.0",
     "@opentelemetry/sdk-trace": "3.2.0",
     "@opentelemetry/sdk-metrics": "3.2.0",
+    "@opentelemetry/sdk-logs": "3.2.0",
     "@opentelemetry/otlp-exporter-base": "0.303.0",
     "@opentelemetry/otlp-grpc-exporter-base": "0.303.0",
     "@opentelemetry/core": "3.2.0",
@@ -37,6 +38,9 @@
     "@opentelemetry/exporter-metrics-otlp-proto": "0.303.0",
     "@opentelemetry/exporter-trace-otlp-grpc": "0.303.0",
     "@opentelemetry/exporter-metrics-otlp-grpc": "0.303.0",
+    "@opentelemetry/exporter-logs-otlp-http": "0.303.0",
+    "@opentelemetry/exporter-logs-otlp-proto": "0.303.0",
+    "@opentelemetry/exporter-logs-otlp-grpc": "0.303.0",
     "ajv": "8.17.1"
   },
   "devDependencies": {

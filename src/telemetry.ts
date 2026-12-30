@@ -1,5 +1,21 @@
 import { randomUUID } from "node:crypto"
-import { type Attributes, type Meter, ROOT_CONTEXT, type Span, type SpanContext, SpanKind, SpanStatusCode, type Tracer, trace } from "@opentelemetry/api"
+import {
+  type Attributes,
+  type Logger,
+  type Meter,
+  ROOT_CONTEXT,
+  SeverityNumber,
+  type Span,
+  type SpanContext,
+  SpanKind,
+  SpanStatusCode,
+  type Tracer,
+  trace
+} from "@opentelemetry/api"
+import type { ExportResult } from "@opentelemetry/core"
+import { OTLPLogExporter as GrpcLogExporter } from "@opentelemetry/exporter-logs-otlp-grpc"
+import { OTLPLogExporter as JsonLogExporter } from "@opentelemetry/exporter-logs-otlp-http"
+import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-proto"
 import { OTLPMetricExporter as GrpcMetricExporter } from "@opentelemetry/exporter-metrics-otlp-grpc"
 import { OTLPMetricExporter as JsonMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http"
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-proto"
@@ -9,6 +25,7 @@ import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto"
 import { CompressionAlgorithm } from "@opentelemetry/otlp-exporter-base"
 import { createEmptyMetadata, createInsecureCredentials, createSslCredentials } from "@opentelemetry/otlp-grpc-exporter-base"
 import { resourceFromAttributes } from "@opentelemetry/resources"
+import { BatchLogRecordProcessor, LoggerProvider, type LogRecordExporter } from "@opentelemetry/sdk-logs"
 import { MeterProvider, PeriodicExportingMetricReader, type PushMetricExporter } from "@opentelemetry/sdk-metrics"
 import {
   AlwaysOffSampler,
@@ -19,7 +36,7 @@ import {
   TraceIdRatioBasedSampler,
   TracerProvider
 } from "@opentelemetry/sdk-trace"
-import { type Config, exporterSecrets, type SignalConfig } from "./config"
+import { type CaptureMode, type Config, exporterSecrets, type Signal, type SignalConfig } from "./config"
 import { type Bounded, PrivacyPipeline } from "./privacy"
 
 export type ExecutionEvent = {
@@ -93,6 +110,7 @@ export type SessionRelationEvent = {
 type ToolState = { started: number; name: string; span?: Span }
 type ModelState = {
   started: number
+  sessionID: string
   span?: Span
   provider: string
   model: string
@@ -101,6 +119,7 @@ type ModelState = {
   retries: number
   retryEvents: Set<string>
   outputParts?: Map<number, string>
+  eventContent?: Attributes
 }
 type CapturedContext = Partial<Record<"gen_ai.input.messages" | "gen_ai.system_instructions" | "gen_ai.tool.definitions" | "gen_ai.output.messages", Bounded>>
 type CompactionState = { started: number; model: ModelState; execution?: Active }
@@ -166,7 +185,9 @@ export class ExecutionTelemetry {
     private readonly now: () => number = Date.now,
     private readonly providerNames: Record<string, string> = {},
     private readonly expiryMillis = 24 * 60 * 60_000,
-    private readonly privacy?: PrivacyPipeline
+    private readonly privacy?: PrivacyPipeline,
+    private readonly logger?: Logger,
+    private readonly captureMode: CaptureMode = "SPAN_ONLY"
   ) {
     this.histogram = meter?.createHistogram("gen_ai.invoke_agent.duration", { unit: "s", advice: { explicitBucketBoundaries: agentDurationBuckets } })
     this.toolDuration = meter?.createHistogram("gen_ai.execute_tool.duration", { unit: "s", advice: { explicitBucketBoundaries: shortDurationBuckets } })
@@ -273,7 +294,7 @@ export class ExecutionTelemetry {
     if (errorType) {
       execution.span?.setStatus({ code: SpanStatusCode.ERROR })
       execution.span?.setAttribute("error.type", errorType)
-      this.captureError(execution.span, event.data.error)
+      this.recordException("gen_ai.invoke_agent.exception", execution.span, event.created, errorType, event.data.error)
       if (event.data.error?.status !== undefined) execution.span?.setAttribute("opencode.error.status", event.data.error.status)
     }
     execution.span?.end(event.created)
@@ -324,28 +345,46 @@ export class ExecutionTelemetry {
       kind === "compaction"
         ? this.compactions.get(event.sessionID)?.model
         : [...(this.active.get(event.sessionID)?.models.values() ?? [])].reverse().find((step) => step.model === event.model.id)
-    if (active) this.attachContent(active.span, content)
+    if (active) this.attachContent(active, content)
     else if (this.pendingContent.size < 2048) this.pendingContent.set(`${kind}:${event.sessionID}:${event.model.id}`, { created: this.now(), content })
   }
 
-  private attachContent(span: Span | undefined, content: CapturedContext): void {
-    if (!span) return
+  private attachContent(step: ModelState, content: CapturedContext): void {
     for (const [key, bounded] of Object.entries(content)) {
       if (!bounded) continue
-      if (bounded.omittedMessages) {
-        span.setAttribute(`opencode.${key}.omitted_messages`, bounded.omittedMessages)
-        span.setAttribute(`opencode.${key}.omitted_bytes`, bounded.omittedBytes)
+      if ((this.captureMode === "EVENT_ONLY" || this.captureMode === "SPAN_AND_EVENT") && this.logger && bounded.value.length) {
+        step.eventContent ??= {}
+        step.eventContent[key] = bounded.value
       }
-      if (bounded.value.length) span.setAttribute(key, bounded.value)
+      if (this.captureMode === "EVENT_ONLY") continue
+      if (bounded.omittedMessages) {
+        step.span?.setAttribute(`opencode.${key}.omitted_messages`, bounded.omittedMessages)
+        step.span?.setAttribute(`opencode.${key}.omitted_bytes`, bounded.omittedBytes)
+      }
+      if (bounded.value.length) step.span?.setAttribute(key, bounded.value)
     }
   }
 
-  private captureError(span: Span | undefined, error: unknown): void {
-    if (!span || !this.privacy || !error || typeof error !== "object") return
+  private recordException(eventName: string, span: Span | undefined, timestamp: number, type: string, error: unknown): void {
+    if (!error || typeof error !== "object") return
+    const attributes: Attributes = { "exception.type": type }
     try {
       const source = error as { message?: unknown; stack?: unknown }
-      if (this.privacy.options.errorMessages && typeof source.message === "string") span.setAttribute("exception.message", this.privacy.text(source.message))
-      if (this.privacy.options.stackTraces && typeof source.stack === "string") span.setAttribute("exception.stacktrace", this.privacy.text(source.stack))
+      if (this.privacy?.options.errorMessages && typeof source.message === "string") attributes["exception.message"] = this.privacy.text(source.message)
+      if (this.privacy?.options.stackTraces && typeof source.stack === "string") attributes["exception.stacktrace"] = this.privacy.text(source.stack)
+    } catch {
+      /* fail open */
+    }
+    if (this.captureMode !== "EVENT_ONLY") {
+      span?.setAttribute("exception.message", attributes["exception.message"])
+      span?.setAttribute("exception.stacktrace", attributes["exception.stacktrace"])
+    }
+    this.emitLog(eventName, SeverityNumber.WARN, timestamp, span, attributes)
+  }
+
+  private emitLog(eventName: string, severityNumber: SeverityNumber, timestamp: number, span: Span | undefined, attributes: Attributes): void {
+    try {
+      this.logger?.emit({ eventName, severityNumber, timestamp, context: span ? trace.setSpan(ROOT_CONTEXT, span) : ROOT_CONTEXT, attributes })
     } catch {
       /* fail open */
     }
@@ -468,10 +507,11 @@ export class ExecutionTelemetry {
         this.tracer && execution.span
           ? this.tracer.startSpan(`chat ${model}`, { kind: SpanKind.CLIENT, startTime: started, attributes: attrs }, parent)
           : undefined
-      execution.models.set(id, { started, span, provider, model, streaming: true, retries: 0, retryEvents: new Set() })
+      const step = { started, sessionID: event.data.sessionID, span, provider, model, streaming: true, retries: 0, retryEvents: new Set<string>() }
+      execution.models.set(id, step)
       execution.inferenceCalls++
       const contentKey = `primary:${event.data.sessionID}:${model}`
-      this.attachContent(span, this.pendingContent.get(contentKey)?.content ?? {})
+      this.attachContent(step, this.pendingContent.get(contentKey)?.content ?? {})
       this.pendingContent.delete(contentKey)
       const terminal = this.takeTerminal<ModelEvent>(key, started)
       if (terminal) this.onModelEvent(terminal)
@@ -517,15 +557,12 @@ export class ExecutionTelemetry {
         },
         parent
       )
-      this.compactions.set(session, {
-        started: event.created,
-        execution,
-        model: { started: event.created, span, provider: "unknown", model: "", retries: 0, retryEvents: new Set() }
-      })
+      const model = { started: event.created, sessionID: session, span, provider: "unknown", model: "", retries: 0, retryEvents: new Set<string>() }
+      this.compactions.set(session, { started: event.created, execution, model })
       if (execution) execution.inferenceCalls++
       for (const [key, value] of this.pendingContent)
         if (key.startsWith(`compaction:${session}:`)) {
-          this.attachContent(span, value.content)
+          this.attachContent(model, value.content)
           this.pendingContent.delete(key)
           break
         }
@@ -548,7 +585,7 @@ export class ExecutionTelemetry {
       compaction.model.span?.setAttribute("gen_ai.request.model", model.id)
     }
     if (this.privacy?.options.outputMessages && event.type === "session.compaction.ended" && typeof event.data.text === "string") {
-      this.attachContent(compaction.model.span, {
+      this.attachContent(compaction.model, {
         "gen_ai.output.messages": this.privacy.bound([{ role: "assistant", parts: [{ type: "text", content: this.privacy.text(event.data.text) }] }])
       })
     }
@@ -565,7 +602,7 @@ export class ExecutionTelemetry {
     const finish = knownFinishReason(data.finish) ?? (outcome === "interrupted" ? "interrupted" : failed && step.streaming ? "error" : undefined)
     if (step.outputParts?.size && this.privacy) {
       const parts = [...step.outputParts].sort(([a], [b]) => a - b).map(([, content]) => ({ type: "text", content }))
-      this.attachContent(step.span, { "gen_ai.output.messages": this.privacy.bound([{ role: "assistant", parts }]) })
+      this.attachContent(step, { "gen_ai.output.messages": this.privacy.bound([{ role: "assistant", parts }]) })
     }
     if (finish) step.span?.setAttribute("gen_ai.response.finish_reasons", [finish])
     step.span?.setAttribute("gen_ai.provider.name", step.provider)
@@ -577,25 +614,38 @@ export class ExecutionTelemetry {
     if (errorType) {
       step.span?.setAttribute("error.type", errorType)
       step.span?.setStatus({ code: SpanStatusCode.ERROR })
-      this.captureError(step.span, data.error)
+      this.recordException("gen_ai.client.inference.exception", step.span, ended, errorType, data.error)
     }
-    this.recordInferenceUsage(step.span, inference, attrs, inferenceUsage(data.tokens))
+    const tokenAttributes = this.recordInferenceUsage(step.span, inference, attrs, inferenceUsage(data.tokens))
     ended = Math.min(ended, step.responseEnded ?? ended)
+    if (this.logger) {
+      this.emitLog("gen_ai.client.inference.operation.details", SeverityNumber.DEBUG, ended, step.span, {
+        ...attrs,
+        ...tokenAttributes,
+        "gen_ai.conversation.id": step.sessionID,
+        "gen_ai.request.stream": step.streaming,
+        "gen_ai.response.finish_reasons": finish ? [finish] : undefined,
+        ...step.eventContent
+      })
+    }
     this.modelDuration?.record(Math.max(0, (ended - step.started) / 1000), attrs)
     if (data.cost !== undefined && Number.isFinite(data.cost) && data.cost >= 0) this.cost?.add(data.cost, dimensions)
     if (step.retries) this.retryCount?.add(step.retries, dimensions)
     step.span?.end(ended)
   }
 
-  private recordInferenceUsage(span: Span | undefined, dimensions: Attributes, attrs: Attributes, usage: Usage): void {
+  private recordInferenceUsage(span: Span | undefined, dimensions: Attributes, attrs: Attributes, usage: Usage): Attributes {
+    const attributes: Attributes = {}
     this.inputTokens?.record(usage.input ?? 0, attrs)
     this.outputTokens?.record(usage.output ?? 0, attrs)
     for (const key of Object.keys(usage) as (keyof Usage)[]) {
       const count = usage[key]
       if (count === undefined) continue
-      if (count > 0 || key === "input" || key === "output") span?.setAttribute(`gen_ai.usage.${usageAttributes[key]}`, count)
+      if (count > 0 || key === "input" || key === "output") attributes[`gen_ai.usage.${usageAttributes[key]}`] = count
       if (count > 0) this.usageCounters.get(key)?.add(count, key === "reasoning" ? dimensions : { ...dimensions, "gen_ai.token.modality": "unknown" })
     }
+    span?.setAttributes(attributes)
+    return attributes
   }
 
   private bufferTerminal(key: string, event: ExecutionEvent | ModelEvent | CompactionEvent): void {
@@ -708,7 +758,8 @@ export class ExecutionTelemetry {
           )
         : undefined
     execution.tools.set(event.id, { started, span, name: event.tool })
-    if (span && this.privacy?.options.toolArguments) span.setAttribute("gen_ai.tool.call.arguments", this.privacy.boundObject(event.input))
+    if (span && this.captureMode !== "EVENT_ONLY" && this.privacy?.options.toolArguments)
+      span.setAttribute("gen_ai.tool.call.arguments", this.privacy.boundObject(event.input))
   }
 
   toolAfter(event: ToolEvent): void {
@@ -725,8 +776,8 @@ export class ExecutionTelemetry {
     })
     tool.span?.setAttribute("opencode.tool.outcome", outcome)
     if (outcome === "error") tool.span?.setAttribute("error.type", "tool.error")
-    if (outcome === "error") this.captureError(tool.span, event.error)
-    if (outcome === "completed" && tool.span && this.privacy?.options.toolResults)
+    if (outcome === "error") this.recordException("gen_ai.execute_tool.exception", tool.span, ended, "tool.error", event.error)
+    if (outcome === "completed" && tool.span && this.captureMode !== "EVENT_ONLY" && this.privacy?.options.toolResults)
       tool.span.setAttribute("gen_ai.tool.call.result", this.privacy.boundObject(event.result))
     if (outcome === "error") tool.span?.setStatus({ code: SpanStatusCode.ERROR })
     tool.span?.end(ended)
@@ -803,17 +854,19 @@ function safeErrorType(type?: string): string {
     : "_OTHER"
 }
 
-export type Exporters = { traces?: SpanExporter; metrics?: PushMetricExporter }
+export type Exporters = { traces?: SpanExporter; metrics?: PushMetricExporter; logs?: LogRecordExporter }
 type HttpOptions = NonNullable<ConstructorParameters<typeof OTLPTraceExporter>[0]>
 type GrpcOptions = NonNullable<ConstructorParameters<typeof GrpcTraceExporter>[0]>
 type Factories = {
   traces: Record<"http/protobuf" | "http/json", (options: HttpOptions) => SpanExporter & { forceFlush(): Promise<void> }>
+  logs?: Record<"http/protobuf" | "http/json", (options: HttpOptions) => LogRecordExporter>
   metrics: Record<
     "http/protobuf" | "http/json",
     (options: HttpOptions) => PushMetricExporter & { selectAggregationTemporality: NonNullable<PushMetricExporter["selectAggregationTemporality"]> }
   >
   grpcTraces?: (options: GrpcOptions) => SpanExporter & { forceFlush(): Promise<void> }
   grpcMetrics?: (options: GrpcOptions) => PushMetricExporter & { selectAggregationTemporality: NonNullable<PushMetricExporter["selectAggregationTemporality"]> }
+  grpcLogs?: (options: GrpcOptions) => LogRecordExporter
   credentials?: {
     ssl: typeof createSslCredentials
     insecure: typeof createInsecureCredentials
@@ -823,8 +876,10 @@ type Factories = {
 const httpFactories: Factories = {
   traces: { "http/protobuf": (options) => new OTLPTraceExporter(options), "http/json": (options) => new JsonTraceExporter(options) },
   metrics: { "http/protobuf": (options) => new OTLPMetricExporter(options), "http/json": (options) => new JsonMetricExporter(options) },
+  logs: { "http/protobuf": (options) => new OTLPLogExporter(options), "http/json": (options) => new JsonLogExporter(options) },
   grpcTraces: (options) => new GrpcTraceExporter(options),
   grpcMetrics: (options) => new GrpcMetricExporter(options),
+  grpcLogs: (options) => new GrpcLogExporter(options),
   credentials: { ssl: createSslCredentials, insecure: createInsecureCredentials, metadata: createEmptyMetadata }
 }
 const setupFailures = new Map<string, number>()
@@ -868,7 +923,7 @@ export function makeExporters(config: Config, factories: Factories = httpFactori
       compression: signal.compression === "gzip" ? CompressionAlgorithm.GZIP : CompressionAlgorithm.NONE
     }
   }
-  const setup = <T>(signal: "traces" | "metrics", protocol: string, construct: () => T): T | undefined => {
+  const setup = <T>(signal: Signal, protocol: string, construct: () => T): T | undefined => {
     try {
       return construct()
     } catch {
@@ -881,6 +936,17 @@ export function makeExporters(config: Config, factories: Factories = httpFactori
       return undefined
     }
   }
+  const exportBatch = <T>(send: (batch: T, done: (result: ExportResult) => void) => void, batch: T, done: (result: ExportResult) => void): void => {
+    try {
+      send(batch, (result) => {
+        if (result.code !== 0) diagnostic()
+        done(result)
+      })
+    } catch {
+      diagnostic()
+      done({ code: 1 })
+    }
+  }
   const traceConfig = config.traces
   if (traceConfig) {
     const exporter = setup("traces", traceConfig.protocol, () =>
@@ -889,15 +955,7 @@ export function makeExporters(config: Config, factories: Factories = httpFactori
     if (exporter) {
       result.traces = {
         export(spans, callback) {
-          try {
-            exporter.export(spans, (result) => {
-              if (result.code !== 0) diagnostic()
-              callback(result)
-            })
-          } catch {
-            diagnostic()
-            callback({ code: 1 })
-          }
+          exportBatch((batch, done) => exporter.export(batch, done), spans, callback)
         },
         shutdown: () => exporter.shutdown(),
         forceFlush: () => exporter.forceFlush()
@@ -912,19 +970,26 @@ export function makeExporters(config: Config, factories: Factories = httpFactori
     if (exporter) {
       result.metrics = {
         export(metrics, callback) {
-          try {
-            exporter.export(metrics, (result) => {
-              if (result.code !== 0) diagnostic()
-              callback(result)
-            })
-          } catch {
-            diagnostic()
-            callback({ code: 1 })
-          }
+          exportBatch((batch, done) => exporter.export(batch, done), metrics, callback)
         },
         shutdown: () => exporter.shutdown(),
         forceFlush: () => exporter.forceFlush(),
         selectAggregationTemporality: (type) => exporter.selectAggregationTemporality(type)
+      }
+    }
+  }
+  const logConfig = config.logs
+  if (logConfig) {
+    const exporter = setup("logs", logConfig.protocol, () =>
+      logConfig.protocol === "grpc" ? factories.grpcLogs?.(grpcOptions(logConfig)) : factories.logs?.[logConfig.protocol](options(logConfig))
+    )
+    if (exporter) {
+      result.logs = {
+        export(logs, callback) {
+          exportBatch((batch, done) => exporter.export(batch, done), logs, callback)
+        },
+        shutdown: () => exporter.shutdown(),
+        forceFlush: () => exporter.forceFlush()
       }
     }
   }
@@ -986,6 +1051,20 @@ export function createTelemetry(
         ]
       })
     : undefined
+  const logs = exporters.logs
+    ? new LoggerProvider({
+        resource,
+        processors: [
+          new BatchLogRecordProcessor({
+            exporter: exporters.logs,
+            maxQueueSize: config.logs?.batchQueueSize ?? 2048,
+            maxExportBatchSize: config.logs?.batchMaxSize ?? 512,
+            scheduledDelayMillis: config.logs?.batchDelayMillis ?? 1000,
+            exportTimeoutMillis: config.logs?.batchTimeoutMillis ?? 30000
+          })
+        ]
+      })
+    : undefined
   const captureEnabled = Object.entries(config.capture).some(([key, value]) => !key.startsWith("redact") && value === true)
   const execution = new ExecutionTelemetry(
     traces?.getTracer("opencode-otel"),
@@ -993,7 +1072,9 @@ export function createTelemetry(
     now,
     config.providerNames,
     config.executionExpiryMillis,
-    captureEnabled ? new PrivacyPipeline(config.capture) : undefined
+    captureEnabled ? new PrivacyPipeline(config.capture) : undefined,
+    logs?.getLogger("opencode-otel"),
+    config.captureMode
   )
   const cleanup = setInterval(
     () => {
@@ -1010,11 +1091,12 @@ export function createTelemetry(
     execution,
     traces,
     metrics,
+    logs,
     async shutdown() {
       clearInterval(cleanup)
       execution.end()
       // SDK shutdown can wait on network I/O. Bound plugin unload independently.
-      const work = Promise.allSettled([traces?.shutdown(), metrics?.shutdown()])
+      const work = Promise.allSettled([traces?.shutdown(), metrics?.shutdown(), logs?.shutdown()])
       let timer: ReturnType<typeof setTimeout> | undefined
       await Promise.race([
         work,

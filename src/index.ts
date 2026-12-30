@@ -28,10 +28,10 @@ export default Plugin.define({
     const instance = establishConfig(registry, proposed)
     for (const diagnostic of proposed.diagnostics) console.info(`[opencode-otel] ${diagnostic}`)
     if (instance.diagnostic) console.info(`[opencode-otel] ${instance.diagnostic}`)
-    if (!pipeline && (instance.config.traces || instance.config.metrics)) {
+    if (!pipeline && (instance.config.traces || instance.config.metrics || instance.config.logs)) {
       try {
         const created = createTelemetry(instance.config, ctx.app.version)
-        if (created.traces || created.metrics) pipeline = created
+        if (created.traces || created.metrics || created.logs) pipeline = created
       } catch {
         console.info("[opencode-otel] Telemetry initialization failed; export disabled")
       }
