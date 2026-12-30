@@ -92,12 +92,12 @@ test("provider request hooks are opt-in, propagate an active model context, and 
     }) as unknown as Plugin.Context
   try {
     const defaultCleanup = await plugin.setup(context(false))
-    expect(registered.size).toBe(0)
+    expect([...registered.keys()].sort()).toEqual(["compaction", "context"])
     if (defaultCleanup) await defaultCleanup()
 
     const cleanup = await plugin.setup(context(true))
     try {
-      expect([...registered.keys()].sort()).toEqual(["experimental.ws.handshake", "http.request"])
+      expect([...registered.keys()].sort()).toEqual(["compaction", "context", "experimental.ws.handshake", "http.request"])
       for (let i = 0; i < 8; i++) await Promise.resolve()
       const http = registered.get("http.request")!
       const request = new Request("https://provider.test", { headers: { authorization: "Bearer private" } })

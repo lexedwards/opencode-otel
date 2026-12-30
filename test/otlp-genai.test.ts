@@ -71,14 +71,15 @@ test("OTLP exports native GenAI arrays and maps that validate against v0.1.0", a
     const step = { ...session, assistantMessageID: "message-1" }
     const model = { id: "mistral-test", providerID: "mistral" }
     execution.onEvent({ type: "session.execution.started", id: "root", created: 1000, data: session }, "project")
-    execution.onModelEvent({ type: "session.step.started", id: "start", created: 1100, data: { ...step, model } })
+    execution.onModelEvent({ type: "session.step.started", id: "start", created: 1100, data: { ...step, model, agentName: "Search Agent" } })
     execution.captureContext(
       {
         ...session,
         model,
         system: [{ type: "text", text: "instructions" }, { type: "text" }],
         messages: [{ role: "user", content: [{ type: "text", text: "query" }, { type: "text" }] }],
-        tools: { read: { input: { type: "object" } }, malformed: { input: { type: 42 } } }
+        tools: { read: { input: { type: "object" } }, malformed: { input: { type: 42 } } },
+        options: { temperature: 0.25, topK: 10, seed: 99, authorization: "secret-request-value" }
       },
       "primary"
     )
@@ -92,6 +93,10 @@ test("OTLP exports native GenAI arrays and maps that validate against v0.1.0", a
     const inference = attributes(otlp.spans().find((span) => span.name === "chat mistral-test")!.attributes)
     const tool = attributes(otlp.spans().find((span) => span.name === "execute_tool read")!.attributes)
     expect(inference["gen_ai.provider.name"]).toBe("mistral")
+    expect(inference).toMatchObject({ "gen_ai.request.temperature": 0.25, "gen_ai.request.top_k": 10, "gen_ai.request.seed": 99 })
+    expect(JSON.stringify(inference)).not.toContain("secret-request-value")
+    expect(otlp.spans().some((span) => span.name === "invoke_agent Search Agent")).toBe(true)
+    expect(tool["gen_ai.agent.name"]).toBe("Search Agent")
     expect(inference["gen_ai.input.messages"]).toEqual([{ role: "user", parts: [{ type: "text", content: "query" }] }])
     expect(inference["gen_ai.tool.definitions"]).toEqual([
       { type: "function", name: "read", parameters: { type: "object" } },

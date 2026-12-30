@@ -39,11 +39,22 @@ export default Plugin.define({
     const controller = new AbortController()
     const hooks: { dispose(): Promise<void> }[] = []
     if (pipeline) {
+      const agentNames = new Map<string, string>()
+      void (async () => {
+        try {
+          const agents = await ctx.agent?.list()
+          for (const agent of agents?.data.slice(0, 512) ?? []) {
+            if (agent.name && agent.name.length <= 128) agentNames.set(agent.id, agent.name)
+          }
+        } catch {
+          /* fail open */
+        }
+      })()
       try {
         hooks.push(
           await ctx.tool.hook("execute.before", (event) => {
             try {
-              pipeline?.execution.toolBefore(event)
+              pipeline?.execution.toolBefore({ ...event, agentName: agentNames.get(event.agent) })
             } catch {
               /* fail open */
             }
@@ -97,7 +108,7 @@ export default Plugin.define({
           propagationFailure()
         }
       }
-      if (Object.entries(instance.config.capture).some(([key, value]) => !key.startsWith("redact") && value === true)) {
+      {
         const registrations: { dispose(): Promise<void> }[] = []
         try {
           registrations.push(
@@ -127,7 +138,7 @@ export default Plugin.define({
               /* fail open */
             }
           }
-          console.info("[opencode-otel] Content capture hooks unavailable; capture disabled")
+          console.info("[opencode-otel] Request context hooks unavailable; request attributes and context capture disabled")
         }
       }
       void (async () => {
@@ -138,7 +149,7 @@ export default Plugin.define({
               !(
                 eventType.startsWith("session.execution.") ||
                 eventType.startsWith("session.step.") ||
-                ["session.compaction.started", "session.compaction.ended", "session.compaction.failed"].includes(eventType) ||
+                eventType.startsWith("session.compaction.") ||
                 eventType === "session.retry.scheduled" ||
                 eventType === "session.created" ||
                 eventType === "session.forked" ||
@@ -160,7 +171,11 @@ export default Plugin.define({
                   event as { type: "session.text.ended"; data: { sessionID: string; assistantMessageID: string; ordinal: number; text: string } }
                 )
               else if (event.type.startsWith("session.compaction.")) pipeline?.execution.onCompactionEvent(event as CompactionEvent)
-              else pipeline?.execution.onModelEvent(event as ModelEvent)
+              else {
+                const model = event as ModelEvent
+                const agentName = model.data.agent && agentNames.get(model.data.agent)
+                pipeline?.execution.onModelEvent(agentName ? { ...model, data: { ...model.data, agentName } } : model)
+              }
             } catch {
               /* fail open */
             }

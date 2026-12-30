@@ -115,12 +115,14 @@ test("overlapping tools are root children with private, once-only outcomes and c
   pipeline.execution.toolBefore({ sessionID: "session-1", id: "call-a", tool: "shell", input: "secret /private/path" })
   pipeline.execution.toolBefore({ sessionID: "session-1", id: "call-a", tool: "shell" })
   time = 1600
-  pipeline.execution.toolBefore({ sessionID: "session-1", id: "call-b", tool: "read" })
+  const generatedID = "tool_1234567890abcdef1234567890abcdef"
+  pipeline.execution.onToolCalled({ sessionID: "session-1", id: generatedID, executed: false })
+  pipeline.execution.toolBefore({ sessionID: "session-1", id: generatedID, tool: "read" })
   time = 1800
   pipeline.execution.toolAfter({ sessionID: "session-1", id: "call-a", tool: "shell", status: "error", error: { message: "secret /private/path" } })
   pipeline.execution.toolAfter({ sessionID: "session-1", id: "call-a", tool: "shell", status: "error" })
   time = 2000
-  pipeline.execution.toolAfter({ sessionID: "session-1", id: "call-b", tool: "read", status: "completed", result: "secret /private/path" })
+  pipeline.execution.toolAfter({ sessionID: "session-1", id: generatedID, tool: "read", status: "completed", result: "secret /private/path" })
   pipeline.execution.onEvent(fixture("session.execution.succeeded", "end-tool", 2500), "project")
   await pipeline.traces?.forceFlush()
   await pipeline.metrics?.forceFlush()
@@ -160,6 +162,7 @@ test("model steps are one client span per logical call with retries, usage and p
     pipeline.execution.onModelEvent({ type, id, created, data: { sessionID: "session-1", assistantMessageID: "msg-1", ...data } } as any)
   pipeline.execution.onEvent(fixture("session.execution.started", "root-model", 1000), "project")
   send("session.step.started", "step-start", 1200, { started: 1100, model: { id: "claude-test", providerID: "anthropic" }, agent: "build" })
+  send("session.step.streamed", "first-attempt-ended", 1250, {})
   send("session.retry.scheduled", "retry-1", 1300, { attempt: 2, at: 1400, error: { type: "provider.rate-limit", message: "secret" } })
   send("session.retry.scheduled", "retry-1", 1300, { attempt: 2, at: 1400, error: { type: "provider.rate-limit", message: "secret" } })
   send("session.step.streamed", "stream-1", 1700, {})
